@@ -1,0 +1,682 @@
+package xray
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+
+	"luch/internal/domain"
+)
+
+const (
+	loopbackAddress        = "127.0.0.1"
+	diagnosticCaptureLimit = 16 << 10
+	diagnosticOutputLimit  = 4 << 10
+	diagnosticLineLimit    = 20
+	validationTimeout      = 10 * time.Second
+)
+
+var (
+	diagnosticUUIDPattern  = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b`)
+	diagnosticVLESSPattern = regexp.MustCompile(`(?i)vless://[^\s"'<>]+`)
+	diagnosticTokenPattern = regexp.MustCompile(`\b[A-Za-z0-9_-]{24,}\b`)
+)
+
+// Runtime owns only the Xray child processes and transient files it creates.
+type Runtime struct {
+	runtimeDir        string
+	configPath        string
+	stdout            io.Writer
+	stderr            io.Writer
+	environ           func() []string
+	lookPath          func(string) (string, error)
+	checkPort         func(int) error
+	validationTimeout time.Duration
+}
+
+// Lease owns the single-runtime lock for one foreground or background manager.
+// It may replace Xray sessions while retaining exclusive ownership across reloads.
+type Lease struct {
+	runtime *Runtime
+	unlock  func()
+	mu      sync.Mutex
+	session *Session
+	closed  bool
+}
+
+// Session owns one started Xray process group.
+type Session struct {
+	command *exec.Cmd
+	done    chan struct{}
+	mu      sync.Mutex
+	result  error
+}
+
+// ProcessError preserves the exit status of a successfully started Xray child.
+type ProcessError struct {
+	code int
+	err  error
+}
+
+func (e *ProcessError) Error() string {
+	return fmt.Sprintf("Xray exited with status %d", e.code)
+}
+
+func (e *ProcessError) Unwrap() error { return e.err }
+func (e *ProcessError) ExitCode() int { return e.code }
+
+func NewRuntime(runtimeDir, configPath string, stdout, stderr io.Writer) *Runtime {
+	return &Runtime{
+		runtimeDir:        runtimeDir,
+		configPath:        configPath,
+		stdout:            stdout,
+		stderr:            stderr,
+		environ:           os.Environ,
+		lookPath:          exec.LookPath,
+		checkPort:         checkLoopbackPort,
+		validationTimeout: validationTimeout,
+	}
+}
+
+func (r *Runtime) Run(endpoint domain.Endpoint, localPort int, configuredPath string) error {
+	lease, err := r.Acquire()
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	if _, err := fmt.Fprintf(r.output(), "Starting Xray on %s:%d.\n", loopbackAddress, localPort); err != nil {
+		return fmt.Errorf("write startup message: %w", err)
+	}
+	session, err := lease.Start(endpoint, localPort, configuredPath, false)
+	if err != nil {
+		return err
+	}
+	return waitSessionWithSignals(session)
+}
+
+// Check validates one endpoint and the local runtime prerequisites without
+// launching the proxy or changing durable state.
+func (r *Runtime) Check(endpoint domain.Endpoint, localPort int, configuredPath string) error {
+	lease, err := r.Acquire()
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	return lease.ValidateCandidate(endpoint, localPort, configuredPath, 0)
+}
+
+func (r *Runtime) Acquire() (*Lease, error) {
+	unlock, err := acquireRuntimeLock(r.runtimeDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Lease{runtime: r, unlock: unlock}, nil
+}
+
+func (l *Lease) Start(endpoint domain.Endpoint, localPort int, configuredPath string, quietValidation bool) (*Session, error) {
+	return l.start(endpoint, localPort, configuredPath, quietValidation, true)
+}
+
+// StartValidated starts a candidate already checked through ValidateCandidate.
+// It is used only while the same lease retains the candidate values across a
+// transactional reload.
+func (l *Lease) StartValidated(endpoint domain.Endpoint, localPort int, configuredPath string) (*Session, error) {
+	return l.start(endpoint, localPort, configuredPath, true, false)
+}
+
+func (l *Lease) start(endpoint domain.Endpoint, localPort int, configuredPath string, quietValidation, validate bool) (*Session, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, errors.New("Xray runtime lease is closed")
+	}
+	if l.session != nil {
+		return nil, errors.New("Xray session is already active")
+	}
+	r := l.runtime
+	data, err := Render(endpoint, localPort)
+	if err != nil {
+		return nil, err
+	}
+	executable, err := r.lookPath(configuredPath)
+	if err != nil {
+		return nil, fmt.Errorf("find Xray executable %q: %w", configuredPath, err)
+	}
+	if err := r.checkPort(localPort); err != nil {
+		return nil, err
+	}
+	if err := writePrivateConfig(r.configPath, data); err != nil {
+		return nil, err
+	}
+	environment := withoutProxyVariables(r.environ())
+	if validate {
+		if err := r.validate(executable, environment, r.configPath, data, quietValidation); err != nil {
+			_ = os.Remove(r.configPath)
+			return nil, err
+		}
+	}
+	command := r.command(executable, environment, "run", "-c", r.configPath)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		_ = os.Remove(r.configPath)
+		return nil, fmt.Errorf("start Xray: %w", err)
+	}
+	session := &Session{command: command, done: make(chan struct{})}
+	l.session = session
+	go func() {
+		result := processResult(command.Wait())
+		_ = os.Remove(r.configPath)
+		session.mu.Lock()
+		session.result = result
+		session.mu.Unlock()
+		l.mu.Lock()
+		if l.session == session {
+			l.session = nil
+		}
+		l.mu.Unlock()
+		close(session.done)
+	}()
+	return session, nil
+}
+
+func (l *Lease) ValidateCandidate(endpoint domain.Endpoint, localPort int, configuredPath string, activePort int) error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return errors.New("Xray runtime lease is closed")
+	}
+	l.mu.Unlock()
+	r := l.runtime
+	data, err := Render(endpoint, localPort)
+	if err != nil {
+		return err
+	}
+	executable, err := r.lookPath(configuredPath)
+	if err != nil {
+		return fmt.Errorf("find Xray executable %q: %w", configuredPath, err)
+	}
+	if localPort != activePort {
+		if err := r.checkPort(localPort); err != nil {
+			return err
+		}
+	}
+	configPath, cleanup, err := writePrivateCandidate(r.runtimeDir, data)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	environment := withoutProxyVariables(r.environ())
+	return r.validate(executable, environment, configPath, data, true)
+}
+
+func (l *Lease) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	if l.session != nil {
+		return errors.New("cannot close Xray runtime lease while a session is active")
+	}
+	l.closed = true
+	l.unlock()
+	return nil
+}
+
+func (s *Session) Done() <-chan struct{} {
+	return s.done
+}
+
+func (s *Session) Wait() error {
+	<-s.done
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.result
+}
+
+func (s *Session) Signal(signal syscall.Signal) error {
+	select {
+	case <-s.done:
+		return nil
+	default:
+	}
+	if err := syscall.Kill(-s.command.Process.Pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("signal Xray: %w", err)
+	}
+	return nil
+}
+
+func (s *Session) Stop(timeout time.Duration) error {
+	select {
+	case <-s.done:
+		return nil
+	default:
+	}
+	if err := s.Signal(syscall.SIGTERM); err != nil {
+		_ = s.command.Process.Kill()
+		<-s.done
+		return err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		return nil
+	case <-timer.C:
+		if err := syscall.Kill(-s.command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("kill Xray after stop timeout: %w", err)
+		}
+		<-s.done
+		return nil
+	}
+}
+
+func (r *Runtime) validate(executable string, environment []string, configPath string, config []byte, quiet bool) error {
+	command := r.command(executable, environment, "run", "-test", "-c", configPath)
+	var diagnostic *tailBuffer
+	if quiet {
+		diagnostic = &tailBuffer{limit: diagnosticCaptureLimit}
+		command.Stdout = diagnostic
+		command.Stderr = diagnostic
+	}
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("start Xray configuration validation: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(r.validationTimeout):
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("Xray configuration validation timed out after %s", r.validationTimeout)
+	}
+	if runErr != nil {
+		if diagnostic != nil {
+			if detail := sanitizeXrayDiagnostic(diagnostic.String(), configPath, config); detail != "" {
+				return fmt.Errorf("Xray rejected generated configuration: %w: %s", runErr, detail)
+			}
+		}
+		return fmt.Errorf("Xray rejected generated configuration: %w", runErr)
+	}
+	return nil
+}
+
+type tailBuffer struct {
+	mu    sync.Mutex
+	data  []byte
+	limit int
+}
+
+func (b *tailBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	written := len(data)
+	if b.limit <= 0 {
+		return written, nil
+	}
+	if len(data) >= b.limit {
+		b.data = append(b.data[:0], data[len(data)-b.limit:]...)
+		return written, nil
+	}
+	overflow := len(b.data) + len(data) - b.limit
+	if overflow > 0 {
+		copy(b.data, b.data[overflow:])
+		b.data = b.data[:len(b.data)-overflow]
+	}
+	b.data = append(b.data, data...)
+	return written, nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.data)
+}
+
+func sanitizeXrayDiagnostic(raw, configPath string, config []byte) string {
+	value := strings.ReplaceAll(raw, configPath, "<runtime-config>")
+	for _, secret := range sensitiveConfigValues(config) {
+		value = strings.ReplaceAll(value, secret, "[redacted]")
+	}
+	value = diagnosticVLESSPattern.ReplaceAllString(value, "[redacted-vless]")
+	value = diagnosticUUIDPattern.ReplaceAllString(value, "[redacted-uuid]")
+	value = diagnosticTokenPattern.ReplaceAllString(value, "[redacted-token]")
+
+	value = strings.Map(func(character rune) rune {
+		switch character {
+		case '\n', '\r', '\t':
+			return character
+		default:
+			if unicode.IsControl(character) {
+				return ' '
+			}
+			return character
+		}
+	}, value)
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	value = strings.ReplaceAll(value, "\r", "\n")
+
+	lines := strings.Split(value, "\n")
+	cleaned := make([]string, 0, min(len(lines), diagnosticLineLimit))
+	for _, line := range lines {
+		line = strings.Join(strings.Fields(line), " ")
+		if line == "" {
+			continue
+		}
+		cleaned = append(cleaned, line)
+		if len(cleaned) == diagnosticLineLimit {
+			break
+		}
+	}
+	value = strings.Join(cleaned, "; ")
+	if len(value) > diagnosticOutputLimit {
+		value = strings.ToValidUTF8(value[:diagnosticOutputLimit], "") + "..."
+	}
+	return value
+}
+
+func sensitiveConfigValues(config []byte) []string {
+	var document any
+	if err := json.Unmarshal(config, &document); err != nil {
+		return nil
+	}
+	sensitiveKeys := map[string]struct{}{
+		"echconfiglist": {}, "id": {}, "mldsa65verify": {}, "password": {},
+		"pinnedpeercertsha256": {}, "shortid": {}, "spiderx": {},
+	}
+	unique := map[string]struct{}{}
+	var inspect func(any)
+	inspect = func(value any) {
+		switch typed := value.(type) {
+		case map[string]any:
+			for key, nested := range typed {
+				if _, sensitive := sensitiveKeys[strings.ToLower(key)]; sensitive {
+					if text, ok := nested.(string); ok && text != "" {
+						unique[text] = struct{}{}
+					}
+				}
+				inspect(nested)
+			}
+		case []any:
+			for _, nested := range typed {
+				inspect(nested)
+			}
+		}
+	}
+	inspect(document)
+
+	result := make([]string, 0, len(unique))
+	for value := range unique {
+		result = append(result, value)
+	}
+	sort.Slice(result, func(left, right int) bool { return len(result[left]) > len(result[right]) })
+	return result
+}
+
+func (r *Runtime) command(executable string, environment []string, arguments ...string) *exec.Cmd {
+	command := exec.Command(executable, arguments...)
+	command.Env = environment
+	command.Stdout = r.output()
+	command.Stderr = r.errorOutput()
+	return command
+}
+
+func (r *Runtime) output() io.Writer {
+	if r.stdout == nil {
+		return io.Discard
+	}
+	return r.stdout
+}
+
+func (r *Runtime) errorOutput() io.Writer {
+	if r.stderr == nil {
+		return io.Discard
+	}
+	return r.stderr
+}
+
+func acquireRuntimeLock(directory string) (func(), error) {
+	if err := secureRuntimeDir(directory); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(directory, ".run.lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open runtime lock: %w", err)
+	}
+	if err := file.Chmod(0o600); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("secure runtime lock: %w", err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errors.New("luch run is already active")
+		}
+		return nil, fmt.Errorf("lock runtime: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+	}, nil
+}
+
+func secureRuntimeDir(path string) error {
+	if path == "" || !filepath.IsAbs(path) {
+		return errors.New("runtime directory must be absolute")
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return fmt.Errorf("create private runtime directory: %w", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect private runtime directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("runtime path is not a directory")
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		return fmt.Errorf("secure private runtime directory: %w", err)
+	}
+	return nil
+}
+
+func writePrivateConfig(path string, data []byte) (returnErr error) {
+	if path == "" || !filepath.IsAbs(path) {
+		return errors.New("runtime configuration path must be absolute")
+	}
+	if err := secureRuntimeDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".xray-*.json")
+	if err != nil {
+		return fmt.Errorf("create temporary Xray configuration: %w", err)
+	}
+	temporary := file.Name()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+		_ = os.Remove(temporary)
+	}()
+	if err := file.Chmod(0o600); err != nil {
+		return fmt.Errorf("secure temporary Xray configuration: %w", err)
+	}
+	if _, err := file.Write(data); err != nil {
+		return fmt.Errorf("write temporary Xray configuration: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("sync temporary Xray configuration: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close temporary Xray configuration: %w", err)
+	}
+	closed = true
+	if err := os.Rename(temporary, path); err != nil {
+		return fmt.Errorf("replace Xray configuration: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("secure Xray configuration: %w", err)
+	}
+	return nil
+}
+
+func writePrivateCandidate(directory string, data []byte) (string, func(), error) {
+	if err := secureRuntimeDir(directory); err != nil {
+		return "", nil, err
+	}
+	file, err := os.CreateTemp(directory, ".candidate-*.json")
+	if err != nil {
+		return "", nil, fmt.Errorf("create candidate Xray configuration: %w", err)
+	}
+	path := file.Name()
+	cleanup := func() { _ = os.Remove(path) }
+	fail := func(err error) (string, func(), error) {
+		_ = file.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		return fail(fmt.Errorf("secure candidate Xray configuration: %w", err))
+	}
+	if _, err := file.Write(data); err != nil {
+		return fail(fmt.Errorf("write candidate Xray configuration: %w", err))
+	}
+	if err := file.Sync(); err != nil {
+		return fail(fmt.Errorf("sync candidate Xray configuration: %w", err))
+	}
+	if err := file.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close candidate Xray configuration: %w", err)
+	}
+	return path, cleanup, nil
+}
+
+func checkLoopbackPort(port int) error {
+	address := fmt.Sprintf("%s:%d", loopbackAddress, port)
+	tcpListener, err := net.Listen("tcp4", address)
+	if err != nil {
+		return fmt.Errorf("local proxy TCP port %s is unavailable: %w", address, err)
+	}
+	if err := tcpListener.Close(); err != nil {
+		return fmt.Errorf("close TCP port check for %s: %w", address, err)
+	}
+	udpAddress := &net.UDPAddr{IP: net.ParseIP(loopbackAddress), Port: port}
+	udpListener, err := net.ListenUDP("udp4", udpAddress)
+	if err != nil {
+		return fmt.Errorf("local proxy UDP port %s is unavailable: %w", address, err)
+	}
+	if err := udpListener.Close(); err != nil {
+		return fmt.Errorf("close UDP port check for %s: %w", address, err)
+	}
+	return nil
+}
+
+func withoutProxyVariables(environment []string) []string {
+	blocked := map[string]struct{}{
+		"HTTP_PROXY": {}, "HTTPS_PROXY": {}, "ALL_PROXY": {},
+		"http_proxy": {}, "https_proxy": {}, "all_proxy": {},
+	}
+	result := make([]string, 0, len(environment))
+	for _, entry := range environment {
+		key, _, found := strings.Cut(entry, "=")
+		if found {
+			if _, remove := blocked[key]; remove {
+				continue
+			}
+		}
+		result = append(result, entry)
+	}
+	return result
+}
+
+func waitWithSignals(command *exec.Cmd) error {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	return waitWithSignalChannel(command, signals)
+}
+
+func waitSessionWithSignals(session *Session) error {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	for {
+		select {
+		case received := <-signals:
+			systemSignal, ok := received.(syscall.Signal)
+			if !ok {
+				continue
+			}
+			if err := session.Signal(systemSignal); err != nil {
+				_ = session.Stop(time.Second)
+				return fmt.Errorf("forward signal to Xray: %w", err)
+			}
+		case <-session.Done():
+			return session.Wait()
+		}
+	}
+}
+
+func waitWithSignalChannel(command *exec.Cmd, signals <-chan os.Signal) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- command.Wait()
+	}()
+	for {
+		select {
+		case received := <-signals:
+			systemSignal, ok := received.(syscall.Signal)
+			if !ok {
+				continue
+			}
+			if err := syscall.Kill(-command.Process.Pid, systemSignal); err != nil && !errors.Is(err, syscall.ESRCH) {
+				_ = command.Process.Kill()
+				<-done
+				return fmt.Errorf("forward signal to Xray: %w", err)
+			}
+		case err := <-done:
+			return processResult(err)
+		}
+	}
+}
+
+func processResult(err error) error {
+	if err == nil {
+		return nil
+	}
+	var exitError *exec.ExitError
+	if !errors.As(err, &exitError) {
+		return fmt.Errorf("wait for Xray: %w", err)
+	}
+	status, ok := exitError.Sys().(syscall.WaitStatus)
+	if !ok {
+		return &ProcessError{code: 1, err: err}
+	}
+	code := status.ExitStatus()
+	if status.Signaled() {
+		code = 128 + int(status.Signal())
+	}
+	if code < 1 || code > 255 {
+		code = 1
+	}
+	return &ProcessError{code: code, err: err}
+}

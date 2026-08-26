@@ -1,0 +1,66 @@
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"luch/internal/application"
+	"luch/internal/background"
+	"luch/internal/cli"
+	"luch/internal/protocol/vless"
+	"luch/internal/storage"
+	"luch/internal/subscription"
+	"luch/internal/xray"
+)
+
+var version = "dev"
+
+type program struct {
+	app     *cli.App
+	control *background.Controller
+}
+
+func main() {
+	program, err := buildProgram()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "luch: %v\n", err)
+		os.Exit(1)
+	}
+	if background.IsBackgroundEntrypoint(os.Args[1:]) {
+		ready := os.NewFile(uintptr(3), "luch-readiness")
+		if ready == nil {
+			fmt.Fprintln(os.Stderr, "luch: background readiness descriptor is missing")
+			os.Exit(1)
+		}
+		defer ready.Close()
+		if err := program.control.ServeBackground(ready); err != nil {
+			fmt.Fprintf(os.Stderr, "luch: %v\n", err)
+			os.Exit(cli.ExitCode(err))
+		}
+		return
+	}
+	if err := program.app.Run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "luch: %v\n", err)
+		os.Exit(cli.ExitCode(err))
+	}
+}
+
+func buildProgram() (*program, error) {
+	paths, err := storage.DefaultPaths()
+	if err != nil {
+		return nil, err
+	}
+	settings := storage.NewConfigStore(paths.ConfigFile)
+	service := application.NewService(
+		storage.NewStore(paths),
+		application.EndpointParserFunc(vless.Parse),
+		subscription.NewLoader(),
+		xray.NewRuntime(paths.RuntimeDir, paths.XrayConfig, os.Stdout, os.Stderr),
+		settings,
+	)
+	control := background.NewController(paths, service, os.Stdout, os.Stderr)
+	return &program{
+		app:     cli.NewControlledTerminal(service, control, os.Stdin, os.Stdout, os.Stderr, version),
+		control: control,
+	}, nil
+}

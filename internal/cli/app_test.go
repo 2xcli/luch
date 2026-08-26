@@ -1,0 +1,535 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"luch/internal/application"
+	"luch/internal/domain"
+	"luch/internal/protocol/vless"
+	"luch/internal/storage"
+	"luch/internal/subscription"
+)
+
+const cliTestLink = "vless://123e4567-e89b-42d3-a456-426614174000@example.com:443?encryption=none&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&fp=chrome&type=grpc#Secret"
+
+func newTestApp(t *testing.T, input string, link string) (*App, *storage.Store, *bytes.Buffer, *bytes.Buffer) {
+	return newTestAppWith(t, input, link, nil, nil)
+}
+
+func newTestAppWith(
+	t *testing.T,
+	input string,
+	link string,
+	runtime application.Runtime,
+	subscriptions application.SubscriptionLoader,
+) (*App, *storage.Store, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	root := t.TempDir()
+	store := storage.NewStore(storage.Paths{DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json")})
+	out := &bytes.Buffer{}
+	errOut := &bytes.Buffer{}
+	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
+	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), subscriptions, runtime, settings)
+	app := New(service, strings.NewReader(input), out, errOut, "test", func(string) (string, error) {
+		return link, nil
+	})
+	return app, store, out, errOut
+}
+
+type fakeRunner struct {
+	endpoint domain.Endpoint
+	port     int
+	path     string
+	err      error
+	runCalls int
+	checks   int
+}
+
+type fakeControl struct {
+	active        *application.ActiveRuntime
+	startResult   application.ActiveRuntime
+	reloadResult  application.ActiveRuntime
+	logs          string
+	foregroundRun bool
+	stopped       bool
+}
+
+func (c *fakeControl) RunForeground() error {
+	c.foregroundRun = true
+	return nil
+}
+
+func (c *fakeControl) Start() (application.ActiveRuntime, error) {
+	return c.startResult, nil
+}
+
+func (c *fakeControl) Stop() error {
+	c.stopped = true
+	return nil
+}
+
+func (c *fakeControl) Reload() (application.ActiveRuntime, error) {
+	return c.reloadResult, nil
+}
+
+func (c *fakeControl) Active() (*application.ActiveRuntime, error) {
+	return c.active, nil
+}
+
+func (c *fakeControl) Logs() (string, error) {
+	return c.logs, nil
+}
+
+type fakeSubscriptionLoader struct {
+	results []subscription.Result
+	errors  []error
+	urls    []string
+}
+
+func (loader *fakeSubscriptionLoader) Load(_ context.Context, rawURL string) (subscription.Result, error) {
+	loader.urls = append(loader.urls, rawURL)
+	index := len(loader.urls) - 1
+	if index < len(loader.errors) && loader.errors[index] != nil {
+		return subscription.Result{}, loader.errors[index]
+	}
+	if index >= len(loader.results) {
+		return subscription.Result{}, errors.New("unexpected subscription load")
+	}
+	return loader.results[index], nil
+}
+
+func (r *fakeRunner) Run(endpoint domain.Endpoint, port int, path string) error {
+	r.runCalls++
+	r.endpoint = endpoint
+	r.port = port
+	r.path = path
+	return r.err
+}
+
+func (r *fakeRunner) Check(endpoint domain.Endpoint, port int, path string) error {
+	r.checks++
+	r.endpoint = endpoint
+	r.port = port
+	r.path = path
+	return r.err
+}
+
+func TestCheckExplicitEndpointDoesNotChangeSelection(t *testing.T) {
+	runner := &fakeRunner{}
+	app, store, out, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	other := domain.Endpoint{
+		ID: "other", Name: "other", Protocol: domain.ProtocolVLESS,
+		Address: "other.example:443", Link: "vless://private",
+	}
+	if err := store.Update(func(catalog *domain.Catalog) error { return catalog.AddManual(other) }); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"check", "manual", "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if runner.checks != 1 || runner.runCalls != 0 || runner.endpoint.Name != "other" {
+		t.Fatalf("runtime calls: %+v", runner)
+	}
+	if !strings.Contains(out.String(), "Checked [manual] other") || !strings.Contains(out.String(), "127.0.0.1:10808 available") {
+		t.Fatalf("check output = %q", out.String())
+	}
+	catalog, err := store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, selected, ok := catalog.SelectedEndpoint()
+	if !ok || selected.Name != "home" {
+		t.Fatalf("selection changed after check: %+v ok=%v", selected, ok)
+	}
+}
+
+func TestRunUsesSelectedEndpointAndConfiguredRuntime(t *testing.T) {
+	runner := &fakeRunner{}
+	app, _, out, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := app.Run([]string{"run"}); err != nil {
+		t.Fatal(err)
+	}
+	if runner.endpoint.Name != "home" || runner.port != 10808 || runner.path != "xray" {
+		t.Fatalf("runner call = %+v", runner)
+	}
+	if !strings.Contains(out.String(), "Selected [manual] home") {
+		t.Fatalf("run output = %q", out.String())
+	}
+}
+
+func TestRunRequiresSelection(t *testing.T) {
+	app, _, _, _ := newTestAppWith(t, "", cliTestLink, &fakeRunner{}, nil)
+	if err := app.Run([]string{"run"}); err == nil || !strings.Contains(err.Error(), "no endpoint selected") {
+		t.Fatalf("run error = %v", err)
+	}
+}
+
+func TestExitCodePreservesRunnerStatus(t *testing.T) {
+	err := &testExitError{error: errors.New("child failed"), code: 17}
+	if code := ExitCode(err); code != 17 {
+		t.Fatalf("exit code = %d", code)
+	}
+}
+
+type testExitError struct {
+	error
+	code int
+}
+
+func (e *testExitError) ExitCode() int { return e.code }
+
+func TestStandaloneWorkflowDoesNotPrintSecret(t *testing.T) {
+	app, _, out, _ := newTestApp(t, "", cliTestLink)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "vless://") || strings.Contains(out.String(), "123e4567") {
+		t.Fatalf("secret appeared in output: %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"list"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "manual") || !strings.Contains(out.String(), "links") {
+		t.Fatalf("source summary = %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"list", "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "home") || !strings.Contains(out.String(), "example.com:443") {
+		t.Fatalf("endpoint list = %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Selected [manual] home") {
+		t.Fatalf("selection output = %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "127.0.0.1:10808") || !strings.Contains(out.String(), "[manual] home") {
+		t.Fatalf("status output = %q", out.String())
+	}
+}
+
+func TestRemoveRequiresConfirmationAndClearsSelection(t *testing.T) {
+	app, store, out, errOut := newTestApp(t, "yes\n", cliTestLink)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := app.Run([]string{"remove", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut.String(), "Remove home?") || !strings.Contains(out.String(), "Removed home") {
+		t.Fatalf("remove output: stdout=%q stderr=%q", out.String(), errOut.String())
+	}
+	catalog, err := store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if catalog.Selected != nil {
+		t.Fatalf("selection remained: %+v", catalog.Selected)
+	}
+}
+
+func TestSourceSummaryDoesNotDumpAllSubscriptionEndpoints(t *testing.T) {
+	app, store, out, _ := newTestApp(t, "", cliTestLink)
+	if err := store.Update(func(catalog *domain.Catalog) error {
+		for sourceNumber := 1; sourceNumber <= 4; sourceNumber++ {
+			source := domain.Source{
+				Name: fmt.Sprintf("sub%d", sourceNumber), Kind: domain.SourceSubscription,
+				SubscriptionURL: fmt.Sprintf("https://example.test/sub%d", sourceNumber),
+			}
+			for endpointNumber := 1; endpointNumber <= 25; endpointNumber++ {
+				source.Endpoints = append(source.Endpoints, domain.Endpoint{
+					ID: fmt.Sprintf("%d-%d", sourceNumber, endpointNumber), Name: fmt.Sprintf("server-%d-%d", sourceNumber, endpointNumber),
+					Protocol: domain.ProtocolVLESS, Address: "example.test:443", Link: "vless://private",
+				})
+			}
+			if err := catalog.AddSource(source); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := app.Run([]string{"list"}); err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Count(strings.TrimSpace(out.String()), "\n") + 1; lines != 6 {
+		t.Fatalf("root list has %d lines, want 6:\n%s", lines, out.String())
+	}
+	if strings.Contains(out.String(), "server-1-1") {
+		t.Fatalf("root list dumped endpoints:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"list", "sub2"}); err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Count(strings.TrimSpace(out.String()), "\n") + 1; lines != 26 {
+		t.Fatalf("source list has %d lines, want 26", lines)
+	}
+	if strings.Contains(out.String(), "server-1-1") || !strings.Contains(out.String(), "server-2-25") {
+		t.Fatalf("source list mixed sources:\n%s", out.String())
+	}
+}
+
+func TestSubscriptionWorkflowDoesNotPrintSecrets(t *testing.T) {
+	const privateURL = "https://example.test/private-subscription-token"
+	first := domain.Endpoint{
+		ID: "stable", Name: "Нидерланды", Protocol: domain.ProtocolVLESS,
+		Address: "one.example:443", Link: cliTestLink,
+	}
+	second := domain.Endpoint{
+		ID: "other", Name: "Germany", Protocol: domain.ProtocolVLESS,
+		Address: "two.example:443", Link: strings.Replace(cliTestLink, "example.com", "two.example", 1),
+	}
+	loader := &fakeSubscriptionLoader{results: []subscription.Result{
+		{Endpoints: []domain.Endpoint{first, second}, Skipped: 2},
+		{Endpoints: []domain.Endpoint{second, {ID: "stable", Name: "Renamed", Protocol: domain.ProtocolVLESS, Address: "one.example:443", Link: cliTestLink}}},
+	}}
+	app, store, out, errOut := newTestAppWith(t, "yes\n", cliTestLink, nil, loader)
+	app.readSecret = func(prompt string) (string, error) {
+		if prompt != "Subscription URL: " {
+			t.Fatalf("prompt = %q", prompt)
+		}
+		return privateURL, nil
+	}
+
+	if err := app.Run([]string{"sub", "add", "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), privateURL) || strings.Contains(out.String(), "vless://") || strings.Contains(out.String(), "123e4567") {
+		t.Fatalf("secret appeared in add output: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "2 VLESS endpoints") || !strings.Contains(out.String(), "skipped 2") {
+		t.Fatalf("add output = %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"list"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "main") || !strings.Contains(out.String(), "subscription") || strings.Contains(out.String(), privateURL) {
+		t.Fatalf("source list = %q", out.String())
+	}
+	out.Reset()
+	if err := app.Run([]string{"list", "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Нидерланды") || !strings.Contains(out.String(), "Germany") {
+		t.Fatalf("endpoint list = %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"use", "main", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := app.Run([]string{"sub", "update", "main"}); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, selected, ok := catalog.SelectedEndpoint()
+	if !ok || selected.ID != "stable" || selected.Name != "Renamed" {
+		t.Fatalf("selection after refresh = %+v ok=%v", selected, ok)
+	}
+	if len(loader.urls) != 2 || loader.urls[0] != privateURL || loader.urls[1] != privateURL {
+		t.Fatalf("loader URLs = %#v", loader.urls)
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"sub", "remove", "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut.String(), "Remove subscription main?") {
+		t.Fatalf("remove prompt = %q", errOut.String())
+	}
+	catalog, err = store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := catalog.Source("main"); exists || catalog.Selected != nil {
+		t.Fatalf("subscription remained after remove: %+v", catalog)
+	}
+}
+
+func TestFailedSubscriptionUpdateKeepsPreviousSnapshot(t *testing.T) {
+	const privateURL = "https://example.test/private-token"
+	loader := &fakeSubscriptionLoader{results: []subscription.Result{{}}, errors: []error{errors.New("subscription request failed")}}
+	app, store, _, _ := newTestAppWith(t, "", cliTestLink, nil, loader)
+	original := domain.Endpoint{ID: "original", Name: "Original", Protocol: domain.ProtocolVLESS, Address: "one.example:443", Link: cliTestLink}
+	if err := store.Update(func(catalog *domain.Catalog) error {
+		return catalog.AddSource(domain.Source{
+			Name: "main", Kind: domain.SourceSubscription, SubscriptionURL: privateURL, Endpoints: []domain.Endpoint{original},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"sub", "update", "main"}); err == nil {
+		t.Fatal("failed update returned nil")
+	}
+	catalog, err := store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, ok := catalog.Source("main")
+	if !ok || len(source.Endpoints) != 1 || source.Endpoints[0].ID != "original" {
+		t.Fatalf("snapshot changed after failed update: %+v", source)
+	}
+}
+
+func TestUsageErrorsUseExitCodeTwo(t *testing.T) {
+	app, _, _, _ := newTestApp(t, "", cliTestLink)
+	err := app.Run([]string{"use", "manual", "zero"})
+	if err == nil || ExitCode(err) != 2 {
+		t.Fatalf("error=%v exit=%d", err, ExitCode(err))
+	}
+}
+
+func TestControlledRuntimeAndConfigCommands(t *testing.T) {
+	root := t.TempDir()
+	store := storage.NewStore(storage.Paths{
+		DataDir:   filepath.Join(root, "data"),
+		StateFile: filepath.Join(root, "data", "state.json"),
+	})
+	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
+	service := application.NewService(
+		store, application.EndpointParserFunc(vless.Parse), nil, &fakeRunner{}, settings,
+	)
+	control := &fakeControl{logs: "event=\"manager_started\"\n"}
+	out := &bytes.Buffer{}
+	app := NewControlled(service, control, strings.NewReader(""), out, io.Discard, "test", func(string) (string, error) {
+		return cliTestLink, nil
+	})
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := service.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.active = &application.ActiveRuntime{
+		Source: "manual", Server: "home", EndpointID: status.Selected.EndpointID,
+		Port: 10808, XrayPath: "xray",
+	}
+	control.startResult = *control.active
+	control.reloadResult = *control.active
+
+	out.Reset()
+	if err := app.Run([]string{"config", "show"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "Port: 10808\nXray: xray\n" {
+		t.Fatalf("config show output = %q", out.String())
+	}
+	out.Reset()
+	if err := app.Run([]string{"config", "set", "port", "10900"}); err != nil {
+		t.Fatal(err)
+	}
+	config, err := settings.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Port != 10900 || !strings.Contains(out.String(), "Run luch reload") {
+		t.Fatalf("config=%+v output=%q", config, out.String())
+	}
+
+	out.Reset()
+	if err := app.Run([]string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Server: [manual] home") ||
+		!strings.Contains(out.String(), "Active proxy: 127.0.0.1:10808") ||
+		!strings.Contains(out.String(), "Configured proxy: 127.0.0.1:10900 (reload required)") ||
+		!strings.Contains(out.String(), "Xray: xray") {
+		t.Fatalf("controlled status output = %q", out.String())
+	}
+
+	for _, command := range [][]string{{"start"}, {"reload"}, {"stop"}, {"logs"}, {"run"}} {
+		out.Reset()
+		if err := app.Run(command); err != nil {
+			t.Fatalf("%v: %v", command, err)
+		}
+	}
+	if !control.stopped || !control.foregroundRun {
+		t.Fatalf("control calls: stopped=%v foreground=%v", control.stopped, control.foregroundRun)
+	}
+}
+
+func TestControlledStatusShowsConfiguredSelectionAndXrayDifferences(t *testing.T) {
+	root := t.TempDir()
+	store := storage.NewStore(storage.Paths{
+		DataDir:   filepath.Join(root, "data"),
+		StateFile: filepath.Join(root, "data", "state.json"),
+	})
+	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
+	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), nil, nil, settings)
+	if _, err := service.AddManual("new", cliTestLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Use("manual", 1); err != nil {
+		t.Fatal(err)
+	}
+	control := &fakeControl{active: &application.ActiveRuntime{
+		Source: "manual", Server: "old", EndpointID: "old-id", Port: 10808, XrayPath: "/old/xray",
+	}}
+	out := &bytes.Buffer{}
+	app := NewControlled(service, control, strings.NewReader(""), out, io.Discard, "test", nil)
+	if err := app.Run([]string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"Active server: [manual] old",
+		"Selected server: [manual] new (reload required)",
+		"Active Xray: /old/xray",
+		"Configured Xray: xray (reload required)",
+	} {
+		if !strings.Contains(out.String(), expected) {
+			t.Fatalf("status missing %q: %q", expected, out.String())
+		}
+	}
+}

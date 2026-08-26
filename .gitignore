@@ -1,0 +1,39 @@
+# Build outputs and reports
+/luch
+/dist/
+/coverage.out
+*.test
+*.prof
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+/config.json
+/state.json
+
+# Xray and runtime artifacts
+/xray
+/*.dat
+/runtime/
+/cache/
+/xray.json
+/control.sock
+*.log
+*.pid
+
+# Local Go workspaces
+go.work
+go.work.sum
+
+# Editors, operating systems, and local agents
+.idea/
+.vscode/
+.DS_Store
+.agents/
+.codex/
+
+# Local Codex working memory and coordination
+/docs/[0-9][0-9]-*.md
+/comm
+/commout

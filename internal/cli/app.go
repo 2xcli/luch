@@ -1,0 +1,556 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+
+	"luch/internal/application"
+	"luch/internal/domain"
+)
+
+type usageError struct {
+	message string
+}
+
+func (e usageError) Error() string { return e.message }
+
+type secretReader func(prompt string) (string, error)
+
+type App struct {
+	input      *bufio.Reader
+	out        io.Writer
+	errOut     io.Writer
+	version    string
+	readSecret secretReader
+	service    *application.Service
+	control    application.RuntimeControl
+}
+
+func New(
+	service *application.Service,
+	input io.Reader,
+	out, errOut io.Writer,
+	version string,
+	readSecret secretReader,
+) *App {
+	return NewControlled(service, nil, input, out, errOut, version, readSecret)
+}
+
+func NewControlled(
+	service *application.Service,
+	control application.RuntimeControl,
+	input io.Reader,
+	out, errOut io.Writer,
+	version string,
+	readSecret secretReader,
+) *App {
+	return &App{
+		input: bufio.NewReader(input), out: out, errOut: errOut,
+		version: version, readSecret: readSecret, service: service, control: control,
+	}
+}
+
+func ExitCode(err error) int {
+	var usage usageError
+	if errors.As(err, &usage) {
+		return 2
+	}
+	var exitCoder interface{ ExitCode() int }
+	if errors.As(err, &exitCoder) {
+		return exitCoder.ExitCode()
+	}
+	return 1
+}
+
+func (a *App) Run(args []string) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		return a.help()
+	}
+	switch args[0] {
+	case "version", "--version":
+		if len(args) != 1 {
+			return usage("version does not accept arguments")
+		}
+		_, err := fmt.Fprintf(a.out, "luch %s\n", a.version)
+		return err
+	case "add":
+		if len(args) != 2 {
+			return usage("usage: luch add NAME")
+		}
+		return a.add(args[1])
+	case "list":
+		if len(args) > 2 {
+			return usage("usage: luch list [SOURCE]")
+		}
+		if len(args) == 1 {
+			return a.listSources()
+		}
+		return a.listEndpoints(args[1])
+	case "use":
+		if len(args) != 3 {
+			return usage("usage: luch use SOURCE NUMBER")
+		}
+		number, err := positiveNumber(args[2])
+		if err != nil {
+			return err
+		}
+		return a.use(args[1], number)
+	case "status":
+		if len(args) != 1 {
+			return usage("status does not accept arguments")
+		}
+		return a.status()
+	case "start":
+		if len(args) != 1 {
+			return usage("start does not accept arguments")
+		}
+		return a.start()
+	case "stop":
+		if len(args) != 1 {
+			return usage("stop does not accept arguments")
+		}
+		return a.stop()
+	case "reload":
+		if len(args) != 1 {
+			return usage("reload does not accept arguments")
+		}
+		return a.reload()
+	case "logs":
+		if len(args) != 1 {
+			return usage("logs does not accept arguments")
+		}
+		return a.logs()
+	case "config":
+		return a.config(args[1:])
+	case "remove":
+		if len(args) != 2 {
+			return usage("usage: luch remove NAME")
+		}
+		return a.remove(args[1])
+	case "run":
+		if len(args) != 1 {
+			return usage("run does not accept arguments")
+		}
+		return a.run()
+	case "sub":
+		return a.sub(args[1:])
+	case "check":
+		return a.check(args[1:])
+	default:
+		return usage("unknown command %q; run luch help", args[0])
+	}
+}
+
+func (a *App) add(name string) error {
+	if !domain.ValidName(name) {
+		return usage("NAME must contain 1-32 ASCII letters, digits, '_' or '-'")
+	}
+	link, err := a.readSecret("VLESS link: ")
+	if err != nil {
+		return err
+	}
+	endpoint, err := a.service.AddManual(name, link)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out, "Added %s to %s.\n", endpoint.Name, domain.ManualSource)
+	return err
+}
+
+func (a *App) listSources() error {
+	sources, err := a.service.ListSources()
+	if err != nil {
+		return err
+	}
+	writer := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(writer, "SOURCE\tTYPE\tSERVERS\tSELECTED"); err != nil {
+		return err
+	}
+	for _, source := range sources {
+		kind := "subscription"
+		if source.Kind == domain.SourceManual {
+			kind = "links"
+		}
+		selected := source.Selected
+		if selected == "" {
+			selected = "-"
+		}
+		if _, err := fmt.Fprintf(writer, "%s\t%s\t%d\t%s\n", source.Name, kind, source.EndpointCount, selected); err != nil {
+			return err
+		}
+	}
+	return writer.Flush()
+}
+
+func (a *App) listEndpoints(sourceName string) error {
+	endpoints, err := a.service.ListEndpoints(sourceName)
+	if err != nil {
+		return err
+	}
+	if len(endpoints) == 0 {
+		_, err := fmt.Fprintf(a.out, "No endpoints in %s.\n", sourceName)
+		return err
+	}
+	writer := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(writer, "#\tSELECTED\tNAME\tPROTOCOL\tADDRESS"); err != nil {
+		return err
+	}
+	for _, endpoint := range endpoints {
+		selected := ""
+		if endpoint.Selected {
+			selected = "*"
+		}
+		if _, err := fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\n", endpoint.Number, selected, endpoint.Name, endpoint.Protocol, endpoint.Address); err != nil {
+			return err
+		}
+	}
+	return writer.Flush()
+}
+
+func (a *App) use(sourceName string, number int) error {
+	selected, err := a.service.Use(sourceName, number)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out, "Selected [%s] %s.\n", selected.Source, selected.Name)
+	return err
+}
+
+func (a *App) status() error {
+	configured, err := a.service.Status()
+	if err != nil {
+		return err
+	}
+	selected := "none"
+	if configured.Selected != nil {
+		selected = fmt.Sprintf("[%s] %s", configured.Selected.Source, configured.Selected.Name)
+	}
+	if a.control == nil {
+		_, err = fmt.Fprintf(a.out, "Proxy: %s\nXray: %s\nSelected: %s\n", configured.ProxyAddress, configured.XrayPath, selected)
+		return err
+	}
+	active, err := a.control.Active()
+	if err != nil {
+		return err
+	}
+	if active == nil {
+		_, err = fmt.Fprintf(a.out, "Luch: stopped\nConfigured proxy: %s\nXray: %s\nSelected server: %s\n",
+			configured.ProxyAddress, configured.XrayPath, selected)
+		return err
+	}
+	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
+	serverMatches := configured.Selected != nil &&
+		configured.Selected.Source == active.Source &&
+		configured.Selected.EndpointID == active.EndpointID
+	activeProxy := fmt.Sprintf("127.0.0.1:%d", active.Port)
+	proxyMatches := configured.ProxyAddress == activeProxy
+	xrayMatches := configured.XrayPath == active.XrayPath
+	if serverMatches && proxyMatches && xrayMatches {
+		_, err = fmt.Fprintf(a.out, "Luch: running\nServer: %s\nProxy: 127.0.0.1:%d\nXray: %s\n",
+			activeServer, active.Port, active.XrayPath)
+		return err
+	}
+	if _, err = fmt.Fprintln(a.out, "Luch: running"); err != nil {
+		return err
+	}
+	if serverMatches {
+		if _, err = fmt.Fprintf(a.out, "Server: %s\n", activeServer); err != nil {
+			return err
+		}
+	} else if _, err = fmt.Fprintf(a.out, "Active server: %s\nSelected server: %s (reload required)\n", activeServer, selected); err != nil {
+		return err
+	}
+	if proxyMatches {
+		if _, err = fmt.Fprintf(a.out, "Proxy: %s\n", activeProxy); err != nil {
+			return err
+		}
+	} else if _, err = fmt.Fprintf(a.out, "Active proxy: %s\nConfigured proxy: %s (reload required)\n", activeProxy, configured.ProxyAddress); err != nil {
+		return err
+	}
+	if xrayMatches {
+		_, err = fmt.Fprintf(a.out, "Xray: %s\n", active.XrayPath)
+	} else {
+		_, err = fmt.Fprintf(a.out, "Active Xray: %s\nConfigured Xray: %s (reload required)\n", active.XrayPath, configured.XrayPath)
+	}
+	return err
+}
+
+func (a *App) run() error {
+	if a.control != nil {
+		return a.control.RunForeground()
+	}
+	return a.service.Run(func(selected application.Selection) error {
+		_, err := fmt.Fprintf(a.out, "Selected [%s] %s.\n", selected.Source, selected.Name)
+		return err
+	})
+}
+
+func (a *App) start() error {
+	if a.control == nil {
+		return errors.New("background runtime control is not configured")
+	}
+	active, err := a.control.Start()
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out, "Started [%s] %s on 127.0.0.1:%d.\n", active.Source, active.Server, active.Port)
+	return err
+}
+
+func (a *App) stop() error {
+	if a.control == nil {
+		return errors.New("background runtime control is not configured")
+	}
+	if err := a.control.Stop(); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(a.out, "Stopped.")
+	return err
+}
+
+func (a *App) reload() error {
+	if a.control == nil {
+		return errors.New("background runtime control is not configured")
+	}
+	active, err := a.control.Reload()
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out, "Reloaded [%s] %s on 127.0.0.1:%d.\n", active.Source, active.Server, active.Port)
+	return err
+}
+
+func (a *App) logs() error {
+	if a.control == nil {
+		return errors.New("background runtime control is not configured")
+	}
+	value, err := a.control.Logs()
+	if err != nil {
+		return err
+	}
+	if value == "" {
+		_, err = fmt.Fprintln(a.out, "No logs.")
+		return err
+	}
+	_, err = fmt.Fprint(a.out, value)
+	return err
+}
+
+func (a *App) config(args []string) error {
+	if len(args) == 1 && args[0] == "show" {
+		settings, err := a.service.Settings()
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(a.out, "Port: %d\nXray: %s\n", settings.Port, settings.XrayPath)
+		return err
+	}
+	if len(args) == 3 && args[0] == "set" && args[1] == "port" {
+		port, err := positiveNumber(args[2])
+		if err != nil {
+			return err
+		}
+		if err := a.service.SetPort(port); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(a.out, "Set proxy port to %d. Run luch reload if Luch is running.\n", port)
+		return err
+	}
+	return usage("usage: luch config show | luch config set port NUMBER")
+}
+
+func (a *App) check(args []string) error {
+	var (
+		result application.CheckResult
+		err    error
+	)
+	switch len(args) {
+	case 0:
+		result, err = a.service.CheckSelected()
+	case 2:
+		number, numberErr := positiveNumber(args[1])
+		if numberErr != nil {
+			return numberErr
+		}
+		result, err = a.service.CheckEndpoint(args[0], number)
+	default:
+		return usage("usage: luch check [SOURCE NUMBER]")
+	}
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out,
+		"Checked [%s] %s.\nXray: %s configuration valid\nProxy: %s available\n",
+		result.Selection.Source, result.Selection.Name, result.XrayPath, result.ProxyAddress,
+	)
+	return err
+}
+
+func (a *App) remove(name string) error {
+	if !domain.ValidName(name) {
+		return usage("NAME must contain 1-32 ASCII letters, digits, '_' or '-'")
+	}
+	if err := a.service.RequireManual(name); err != nil {
+		return err
+	}
+	confirmed, err := a.confirm(fmt.Sprintf("Remove %s? [y/N]: ", name))
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		_, err := fmt.Fprintln(a.out, "Cancelled.")
+		return err
+	}
+	if err := a.service.RemoveManual(name); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out, "Removed %s.\n", name)
+	return err
+}
+
+func (a *App) sub(args []string) error {
+	if len(args) == 0 {
+		return usage("usage: luch sub <add|update|remove> NAME")
+	}
+	switch args[0] {
+	case "add":
+		if len(args) != 2 {
+			return usage("usage: luch sub add NAME")
+		}
+		return a.subAdd(args[1])
+	case "update":
+		if len(args) != 2 {
+			return usage("usage: luch sub update NAME")
+		}
+		return a.subUpdate(args[1])
+	case "remove":
+		if len(args) != 2 {
+			return usage("usage: luch sub remove NAME")
+		}
+		return a.subRemove(args[1])
+	default:
+		return usage("unknown subcommand %q; use add, update, or remove", args[0])
+	}
+}
+
+func (a *App) subAdd(name string) error {
+	if !domain.ValidName(name) || name == domain.ManualSource {
+		return usage("NAME must contain 1-32 ASCII letters, digits, '_' or '-' and must not be manual")
+	}
+	if err := a.service.CanAddSubscription(name); err != nil {
+		return err
+	}
+	rawURL, err := a.readSecret("Subscription URL: ")
+	if err != nil {
+		return err
+	}
+	result, err := a.service.AddSubscription(context.Background(), name, rawURL)
+	if err != nil {
+		return err
+	}
+	return a.printSubscriptionResult("Added", result)
+}
+
+func (a *App) subUpdate(name string) error {
+	if !domain.ValidName(name) || name == domain.ManualSource {
+		return usage("NAME must identify a subscription source")
+	}
+	result, err := a.service.UpdateSubscription(context.Background(), name)
+	if err != nil {
+		return err
+	}
+	return a.printSubscriptionResult("Updated", result)
+}
+
+func (a *App) subRemove(name string) error {
+	if !domain.ValidName(name) || name == domain.ManualSource {
+		return usage("NAME must identify a subscription source")
+	}
+	if err := a.service.RequireSubscription(name); err != nil {
+		return err
+	}
+	confirmed, err := a.confirm(fmt.Sprintf("Remove subscription %s? [y/N]: ", name))
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		_, err := fmt.Fprintln(a.out, "Cancelled.")
+		return err
+	}
+	if err := a.service.RemoveSubscription(name); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out, "Removed subscription %s.\n", name)
+	return err
+}
+
+func (a *App) printSubscriptionResult(action string, result application.SubscriptionResult) error {
+	if result.Skipped == 0 {
+		_, err := fmt.Fprintf(a.out, "%s %s: %d VLESS endpoints.\n", action, result.Name, result.Endpoints)
+		return err
+	}
+	_, err := fmt.Fprintf(a.out, "%s %s: %d VLESS endpoints; skipped %d unsupported or invalid entries.\n", action, result.Name, result.Endpoints, result.Skipped)
+	return err
+}
+
+func (a *App) confirm(prompt string) (bool, error) {
+	if _, err := fmt.Fprint(a.errOut, prompt); err != nil {
+		return false, err
+	}
+	line, err := a.input.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, fmt.Errorf("read confirmation: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (a *App) help() error {
+	_, err := fmt.Fprint(a.out, `luch — a small Xray proxy manager
+
+Available commands:
+  luch add NAME             add a VLESS link to manual
+  luch list                 list sources and endpoint counts
+  luch list SOURCE          list endpoints from one source
+  luch use SOURCE NUMBER    select an endpoint
+  luch status               show effective proxy settings and selection
+  luch start                start Luch in the background
+  luch stop                 stop the running Luch manager
+  luch reload               apply selected server and runtime settings
+  luch logs                 show bounded lifecycle diagnostics
+  luch check                check the selected endpoint and local runtime
+  luch check SOURCE NUMBER  check an endpoint without selecting it
+  luch run                  run Xray in the foreground
+  luch config show          show effective runtime configuration
+  luch config set port N    set the local proxy port
+  luch remove NAME          remove a manual endpoint
+  luch sub add NAME         add a named subscription
+  luch sub update NAME      refresh a subscription
+  luch sub remove NAME      remove a subscription
+  luch version              show the build version
+
+`)
+	return err
+}
+
+func usage(format string, args ...any) error {
+	return usageError{message: fmt.Sprintf(format, args...)}
+}
+
+func positiveNumber(value string) (int, error) {
+	number, err := strconv.Atoi(value)
+	if err != nil || number < 1 {
+		return 0, usage("NUMBER must be a positive integer")
+	}
+	return number, nil
+}
