@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/runtimeguard"
 	"luch/internal/storage"
 	"luch/internal/tun"
 	"luch/internal/xray"
@@ -70,6 +71,13 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 		return err
 	}
 	defer lease.Close()
+	if mode == application.RuntimeModeTUN {
+		guard, err := runtimeguard.AcquireTUN(m.paths.RuntimeDir)
+		if err != nil {
+			return err
+		}
+		defer guard.Close()
+	}
 
 	listener, err := listenControl(m.paths.ControlSocket)
 	if err != nil {

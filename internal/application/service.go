@@ -16,7 +16,7 @@ type CatalogStore interface {
 }
 
 type SettingsStore interface {
-	RuntimeSettings() (port int, xrayPath string, err error)
+	RuntimeSettings() (port int, xrayPath, checkURL string, err error)
 	SetPort(port int) error
 }
 
@@ -41,7 +41,11 @@ type SubscriptionLoader interface {
 
 type Runtime interface {
 	Run(domain.Endpoint, int, string) error
-	Check(domain.Endpoint, int, string) error
+}
+
+type EndpointProber interface {
+	AcquireCheckGuard() (CheckGuard, error)
+	Probe(context.Context, ProbeRequest) (ProbeMeasurement, error)
 }
 
 type SourceSummary struct {
@@ -76,6 +80,7 @@ type UseResult struct {
 type Settings struct {
 	Port     int
 	XrayPath string
+	CheckURL string
 }
 
 type RuntimeTarget struct {
@@ -101,17 +106,12 @@ type SubscriptionResult struct {
 	Skipped   int
 }
 
-type CheckResult struct {
-	Selection    Selection
-	ProxyAddress string
-	XrayPath     string
-}
-
 type Service struct {
 	store         CatalogStore
 	parser        EndpointParser
 	subscriptions SubscriptionLoader
 	runtime       Runtime
+	prober        EndpointProber
 	settings      SettingsStore
 }
 
@@ -120,11 +120,12 @@ func NewService(
 	parser EndpointParser,
 	subscriptions SubscriptionLoader,
 	runtime Runtime,
+	prober EndpointProber,
 	settings SettingsStore,
 ) *Service {
 	return &Service{
 		store: store, parser: parser, subscriptions: subscriptions, runtime: runtime,
-		settings: settings,
+		prober: prober, settings: settings,
 	}
 }
 
@@ -249,11 +250,11 @@ func (s *Service) Settings() (Settings, error) {
 	if s.settings == nil {
 		return Settings{}, errors.New("runtime settings are not configured")
 	}
-	port, xrayPath, err := s.settings.RuntimeSettings()
+	port, xrayPath, checkURL, err := s.settings.RuntimeSettings()
 	if err != nil {
 		return Settings{}, err
 	}
-	return Settings{Port: port, XrayPath: xrayPath}, nil
+	return Settings{Port: port, XrayPath: xrayPath, CheckURL: checkURL}, nil
 }
 
 func (s *Service) SetPort(port int) error {
@@ -304,33 +305,6 @@ func (s *Service) Run(beforeStart func(Selection) error) error {
 		}
 	}
 	return s.runtime.Run(target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
-}
-
-func (s *Service) CheckSelected() (CheckResult, error) {
-	selected, err := s.selected()
-	if err != nil {
-		return CheckResult{}, err
-	}
-	return s.check(selected)
-}
-
-func (s *Service) CheckEndpoint(sourceName string, number int) (CheckResult, error) {
-	catalog, err := s.store.Read()
-	if err != nil {
-		return CheckResult{}, err
-	}
-	source, ok := catalog.Source(sourceName)
-	if !ok {
-		return CheckResult{}, fmt.Errorf("source %q not found", sourceName)
-	}
-	if number < 1 || number > len(source.Endpoints) {
-		return CheckResult{}, fmt.Errorf("source %q has no endpoint %d", sourceName, number)
-	}
-	endpoint := source.Endpoints[number-1]
-	return s.check(selectedEndpoint{
-		selection: Selection{Source: sourceName, Name: endpoint.Name, EndpointID: endpoint.ID},
-		endpoint:  endpoint,
-	})
 }
 
 func (s *Service) RequireManual(name string) error {
@@ -445,20 +419,6 @@ func (s *Service) selected() (selectedEndpoint, error) {
 		selection: Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID},
 		endpoint:  endpoint,
 	}, nil
-}
-
-func (s *Service) check(selected selectedEndpoint) (CheckResult, error) {
-	if s.runtime == nil {
-		return CheckResult{}, errors.New("Xray runtime is not configured")
-	}
-	settings, err := s.Settings()
-	if err != nil {
-		return CheckResult{}, err
-	}
-	if err := s.runtime.Check(selected.endpoint, settings.Port, settings.XrayPath); err != nil {
-		return CheckResult{}, err
-	}
-	return CheckResult{Selection: selected.selection, ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath}, nil
 }
 
 func address(port int) string {

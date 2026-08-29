@@ -1,10 +1,14 @@
 package application_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"luch/internal/application"
 	"luch/internal/domain"
@@ -20,6 +24,19 @@ type recordingRuntime struct {
 	events  *[]string
 }
 
+type testRuntime interface {
+	application.Runtime
+	application.EndpointProber
+}
+
+type noopCheckGuard struct{}
+
+func (noopCheckGuard) Close() error { return nil }
+
+func (r *recordingRuntime) AcquireCheckGuard() (application.CheckGuard, error) {
+	return noopCheckGuard{}, nil
+}
+
 func (r *recordingRuntime) Run(endpoint domain.Endpoint, _ int, _ string) error {
 	r.run = endpoint
 	if r.events != nil {
@@ -28,12 +45,12 @@ func (r *recordingRuntime) Run(endpoint domain.Endpoint, _ int, _ string) error 
 	return nil
 }
 
-func (r *recordingRuntime) Check(endpoint domain.Endpoint, _ int, _ string) error {
-	r.checked = endpoint
-	return nil
+func (r *recordingRuntime) Probe(_ context.Context, request application.ProbeRequest) (application.ProbeMeasurement, error) {
+	r.checked = request.Endpoint
+	return application.ProbeMeasurement{}, nil
 }
 
-func newService(t *testing.T, runtime application.Runtime) (*application.Service, *storage.Store) {
+func newService(t *testing.T, runtime testRuntime) (*application.Service, *storage.Store) {
 	t.Helper()
 	root := t.TempDir()
 	store := storage.NewStore(storage.Paths{
@@ -42,7 +59,7 @@ func newService(t *testing.T, runtime application.Runtime) (*application.Service
 	})
 	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
 	service := application.NewService(
-		store, application.EndpointParserFunc(vless.Parse), nil, runtime, settings,
+		store, application.EndpointParserFunc(vless.Parse), nil, runtime, runtime, settings,
 	)
 	return service, store
 }
@@ -61,12 +78,12 @@ func TestCheckEndpointDoesNotChangeSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := service.CheckEndpoint(domain.ManualSource, 2)
+	result, err := service.CheckEndpoint(context.Background(), domain.ManualSource, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Selection.Name != "other" || runtime.checked.Name != "other" {
-		t.Fatalf("checked endpoint = %+v runtime=%+v", result.Selection, runtime.checked)
+	if len(result.Results) != 1 || result.Results[0].Name != "other" || runtime.checked.Name != "other" {
+		t.Fatalf("checked endpoint = %+v runtime=%+v", result.Results, runtime.checked)
 	}
 	catalog, err := store.Read()
 	if err != nil {
@@ -130,5 +147,144 @@ func TestRunNotifiesBeforeStartingRuntime(t *testing.T) {
 	}
 	if strings.Join(events, ",") != "notify,runtime" || runtime.run.Name != "home" {
 		t.Fatalf("events=%v runtime=%+v", events, runtime.run)
+	}
+}
+
+type scriptedProber struct {
+	mu         sync.Mutex
+	current    int
+	maxCurrent int
+	calls      []string
+	latencies  map[string]time.Duration
+	errors     map[string]error
+	release    <-chan struct{}
+}
+
+func (p *scriptedProber) AcquireCheckGuard() (application.CheckGuard, error) {
+	return noopCheckGuard{}, nil
+}
+
+func (p *scriptedProber) Probe(ctx context.Context, request application.ProbeRequest) (application.ProbeMeasurement, error) {
+	p.mu.Lock()
+	p.current++
+	if p.current > p.maxCurrent {
+		p.maxCurrent = p.current
+	}
+	p.calls = append(p.calls, request.Endpoint.Name)
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.current--
+		p.mu.Unlock()
+	}()
+	if p.release != nil {
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return application.ProbeMeasurement{}, ctx.Err()
+		}
+	}
+	if err := p.errors[request.Endpoint.Name]; err != nil {
+		return application.ProbeMeasurement{}, err
+	}
+	return application.ProbeMeasurement{Latency: p.latencies[request.Endpoint.Name]}, nil
+}
+
+func newProbeService(t *testing.T, prober application.EndpointProber, count int) (*application.Service, *storage.Store) {
+	t.Helper()
+	root := t.TempDir()
+	store := storage.NewStore(storage.Paths{
+		DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json"),
+	})
+	service := application.NewService(
+		store, application.EndpointParserFunc(vless.Parse), nil, nil, prober,
+		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
+	)
+	for number := 1; number <= count; number++ {
+		link := strings.Replace(applicationTestLink, "example.com", fmt.Sprintf("server%d.example", number), 1)
+		link = strings.Replace(link, "#Secret", fmt.Sprintf("#server%d", number), 1)
+		if _, err := service.AddManual(fmt.Sprintf("server%d", number), link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return service, store
+}
+
+func TestCheckSourceSortsReadyByLatencyAndFailuresByNumber(t *testing.T) {
+	prober := &scriptedProber{
+		latencies: map[string]time.Duration{"server1": 30 * time.Millisecond, "server3": 10 * time.Millisecond},
+		errors: map[string]error{
+			"server2": application.NewProbeError(application.ProbeFailureNetwork, errors.New("offline")),
+			"server4": application.NewProbeError(application.ProbeFailureTLS, errors.New("bad certificate")),
+		},
+	}
+	service, _ := newProbeService(t, prober, 4)
+	summary, err := service.CheckSource(context.Background(), domain.ManualSource, nil)
+	var failed *application.CheckFailedError
+	if !errors.As(err, &failed) || failed.Failed != 2 || failed.Total != 4 {
+		t.Fatalf("check error = %v", err)
+	}
+	if summary.TargetHost != "www.gstatic.com" || summary.Succeeded != 2 || summary.Failed != 2 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	wantNames := []string{"server3", "server1", "server2", "server4"}
+	wantFailures := []application.ProbeFailure{"", "", application.ProbeFailureNetwork, application.ProbeFailureTLS}
+	for index := range wantNames {
+		if summary.Results[index].Name != wantNames[index] || summary.Results[index].Failure != wantFailures[index] {
+			t.Fatalf("result %d = %+v", index, summary.Results[index])
+		}
+	}
+}
+
+func TestCheckSourceUsesAtMostFourWorkers(t *testing.T) {
+	release := make(chan struct{})
+	prober := &scriptedProber{latencies: map[string]time.Duration{}, errors: map[string]error{}, release: release}
+	service, _ := newProbeService(t, prober, 8)
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.CheckSource(context.Background(), domain.ManualSource, nil)
+		done <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		prober.mu.Lock()
+		current, maximum := prober.current, prober.maxCurrent
+		prober.mu.Unlock()
+		if current == 4 {
+			if maximum != 4 {
+				t.Fatalf("maximum concurrency = %d", maximum)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("workers did not reach four concurrent probes: current=%d max=%d", current, maximum)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	prober.mu.Lock()
+	defer prober.mu.Unlock()
+	if prober.maxCurrent != 4 || len(prober.calls) != 8 {
+		t.Fatalf("maximum=%d calls=%d", prober.maxCurrent, len(prober.calls))
+	}
+}
+
+func TestCheckSourceCancellationReturnsCanceledRows(t *testing.T) {
+	release := make(chan struct{})
+	prober := &scriptedProber{latencies: map[string]time.Duration{}, errors: map[string]error{}, release: release}
+	service, _ := newProbeService(t, prober, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	summary, err := service.CheckSource(ctx, domain.ManualSource, nil)
+	if err == nil || summary.Failed != 5 {
+		t.Fatalf("summary=%+v error=%v", summary, err)
+	}
+	for _, result := range summary.Results {
+		if result.Failure != application.ProbeFailureCanceled {
+			t.Fatalf("canceled result = %+v", result)
+		}
 	}
 }

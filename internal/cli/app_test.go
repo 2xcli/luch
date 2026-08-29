@@ -8,7 +8,9 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"luch/internal/application"
 	"luch/internal/domain"
@@ -27,7 +29,10 @@ func newTestAppWith(
 	t *testing.T,
 	input string,
 	link string,
-	runtime application.Runtime,
+	runtime interface {
+		application.Runtime
+		application.EndpointProber
+	},
 	subscriptions application.SubscriptionLoader,
 ) (*App, *storage.Store, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
@@ -36,7 +41,7 @@ func newTestAppWith(
 	out := &bytes.Buffer{}
 	errOut := &bytes.Buffer{}
 	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
-	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), subscriptions, runtime, settings)
+	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), subscriptions, runtime, runtime, settings)
 	app := New(service, strings.NewReader(input), out, errOut, "test", func(string) (string, error) {
 		return link, nil
 	})
@@ -44,13 +49,20 @@ func newTestAppWith(
 }
 
 type fakeRunner struct {
+	mu       sync.Mutex
 	endpoint domain.Endpoint
 	port     int
 	path     string
 	err      error
 	runCalls int
 	checks   int
+	guards   int
+	guardErr error
 }
+
+type fakeCheckGuard struct{}
+
+func (fakeCheckGuard) Close() error { return nil }
 
 type fakeControl struct {
 	active        *application.ActiveRuntime
@@ -124,6 +136,8 @@ func (loader *fakeSubscriptionLoader) Load(_ context.Context, rawURL string) (su
 }
 
 func (r *fakeRunner) Run(endpoint domain.Endpoint, port int, path string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.runCalls++
 	r.endpoint = endpoint
 	r.port = port
@@ -131,12 +145,20 @@ func (r *fakeRunner) Run(endpoint domain.Endpoint, port int, path string) error 
 	return r.err
 }
 
-func (r *fakeRunner) Check(endpoint domain.Endpoint, port int, path string) error {
+func (r *fakeRunner) Probe(_ context.Context, request application.ProbeRequest) (application.ProbeMeasurement, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.checks++
-	r.endpoint = endpoint
-	r.port = port
-	r.path = path
-	return r.err
+	r.endpoint = request.Endpoint
+	r.path = request.XrayPath
+	return application.ProbeMeasurement{Latency: 25 * time.Millisecond}, r.err
+}
+
+func (r *fakeRunner) AcquireCheckGuard() (application.CheckGuard, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.guards++
+	return fakeCheckGuard{}, r.guardErr
 }
 
 func TestCheckExplicitEndpointDoesNotChangeSelection(t *testing.T) {
@@ -160,10 +182,11 @@ func TestCheckExplicitEndpointDoesNotChangeSelection(t *testing.T) {
 	if err := app.Run([]string{"check", "manual", "2"}); err != nil {
 		t.Fatal(err)
 	}
-	if runner.checks != 1 || runner.runCalls != 0 || runner.endpoint.Name != "other" {
+	if runner.checks != 1 || runner.guards != 1 || runner.runCalls != 0 || runner.endpoint.Name != "other" {
 		t.Fatalf("runtime calls: %+v", runner)
 	}
-	if !strings.Contains(out.String(), "Checked [manual] other") || !strings.Contains(out.String(), "127.0.0.1:10808 available") {
+	if !strings.Contains(out.String(), "Target: www.gstatic.com") ||
+		!strings.Contains(out.String(), "[manual] other") || !strings.Contains(out.String(), "ready") {
 		t.Fatalf("check output = %q", out.String())
 	}
 	catalog, err := store.Read()
@@ -173,6 +196,104 @@ func TestCheckExplicitEndpointDoesNotChangeSelection(t *testing.T) {
 	_, selected, ok := catalog.SelectedEndpoint()
 	if !ok || selected.Name != "home" {
 		t.Fatalf("selection changed after check: %+v ok=%v", selected, ok)
+	}
+}
+
+func TestCheckSourceChecksEveryEndpointAndPrintsTable(t *testing.T) {
+	runner := &fakeRunner{}
+	app, store, out, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	for number := 1; number <= 3; number++ {
+		endpoint := domain.Endpoint{
+			ID: fmt.Sprintf("server-%d", number), Name: fmt.Sprintf("server%d", number), Protocol: domain.ProtocolVLESS,
+			Address: fmt.Sprintf("server%d.example:443", number), Link: "vless://private",
+		}
+		if err := store.Update(func(catalog *domain.Catalog) error { return catalog.AddManual(endpoint) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.Run([]string{"check", "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	if runner.checks != 3 || runner.guards != 1 {
+		t.Fatalf("probe calls = %d guards = %d", runner.checks, runner.guards)
+	}
+	for number := 1; number <= 3; number++ {
+		if !strings.Contains(out.String(), fmt.Sprintf("[manual] server%d", number)) {
+			t.Fatalf("missing server %d in output: %q", number, out.String())
+		}
+	}
+}
+
+func TestCheckRejectsActiveTUNBeforeStartingProbe(t *testing.T) {
+	runner := &fakeRunner{}
+	app, _, _, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	app.control = &fakeControl{active: &application.ActiveRuntime{Mode: application.RuntimeModeTUN}}
+	if err := app.Run([]string{"check"}); err == nil || !strings.Contains(err.Error(), "TUN mode is active") {
+		t.Fatalf("active TUN check error = %v", err)
+	}
+	if runner.checks != 0 || runner.guards != 0 {
+		t.Fatalf("probe ran %d times with %d guards during active TUN", runner.checks, runner.guards)
+	}
+}
+
+func TestCheckAllowsActiveNormalRuntime(t *testing.T) {
+	runner := &fakeRunner{}
+	app, _, out, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	app.control = &fakeControl{active: &application.ActiveRuntime{Mode: application.RuntimeModeNormal}}
+	out.Reset()
+	if err := app.Run([]string{"check"}); err != nil {
+		t.Fatal(err)
+	}
+	if runner.checks != 1 || runner.guards != 1 || !strings.Contains(out.String(), "ready") {
+		t.Fatalf("checks=%d guards=%d output=%q", runner.checks, runner.guards, out.String())
+	}
+}
+
+func TestCheckRejectsConcurrentStartWhenIdleGuardIsUnavailable(t *testing.T) {
+	runner := &fakeRunner{guardErr: errors.New("luch run is already active")}
+	app, _, _, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	err := app.Run([]string{"check", "manual", "1"})
+	if err == nil || !strings.Contains(err.Error(), "guard check against TUN mode") {
+		t.Fatalf("guard error = %v", err)
+	}
+	if runner.checks != 0 || runner.guards != 1 {
+		t.Fatalf("checks=%d guards=%d", runner.checks, runner.guards)
+	}
+}
+
+func TestCheckPrintsFailedRowsBeforeReturningExitOne(t *testing.T) {
+	runner := &fakeRunner{err: errors.New("synthetic probe failure")}
+	app, _, out, _ := newTestAppWith(t, "", cliTestLink, runner, nil)
+	if err := app.Run([]string{"add", "home"}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err := app.Run([]string{"check", "manual", "1"})
+	if ExitCode(err) != 1 || !strings.Contains(out.String(), "failed") || !strings.Contains(out.String(), "xray") {
+		t.Fatalf("exit=%d error=%v output=%q", ExitCode(err), err, out.String())
+	}
+}
+
+func TestCheckRejectsExtraArgumentsAsUsage(t *testing.T) {
+	app, _, _, _ := newTestAppWith(t, "", cliTestLink, &fakeRunner{}, nil)
+	err := app.Run([]string{"check", "manual", "1", "extra"})
+	if ExitCode(err) != 2 {
+		t.Fatalf("exit=%d error=%v", ExitCode(err), err)
 	}
 }
 
@@ -453,7 +574,7 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 	})
 	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
 	service := application.NewService(
-		store, application.EndpointParserFunc(vless.Parse), nil, &fakeRunner{}, settings,
+		store, application.EndpointParserFunc(vless.Parse), nil, &fakeRunner{}, &fakeRunner{}, settings,
 	)
 	control := &fakeControl{logs: "event=\"manager_started\"\n"}
 	out := &bytes.Buffer{}
@@ -481,7 +602,7 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 	if err := app.Run([]string{"config", "show"}); err != nil {
 		t.Fatal(err)
 	}
-	if out.String() != "Port: 10808\nXray: xray\n" {
+	if out.String() != "Port: 10808\nXray: xray\nCheck target: https://www.gstatic.com/generate_204\n" {
 		t.Fatalf("config show output = %q", out.String())
 	}
 	out.Reset()
@@ -539,7 +660,7 @@ func TestUseStoresOnlyWhenStoppedAndAppliesExpectedSelectionWhenRunning(t *testi
 		DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json"),
 	})
 	service := application.NewService(
-		store, application.EndpointParserFunc(vless.Parse), nil, nil,
+		store, application.EndpointParserFunc(vless.Parse), nil, nil, nil,
 		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
 	)
 	if _, err := service.AddManual("one", cliTestLink); err != nil {
@@ -593,7 +714,7 @@ func TestUseApplyFailureKeepsDesiredSelectionAndReportsActiveServer(t *testing.T
 		DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json"),
 	})
 	service := application.NewService(
-		store, application.EndpointParserFunc(vless.Parse), nil, nil,
+		store, application.EndpointParserFunc(vless.Parse), nil, nil, nil,
 		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
 	)
 	if _, err := service.AddManual("one", cliTestLink); err != nil {
@@ -669,7 +790,7 @@ func TestStoppedStatusReportsSuspiciousTUNStateWithoutCleanup(t *testing.T) {
 	root := t.TempDir()
 	service := application.NewService(
 		storage.NewStore(storage.Paths{DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json")}),
-		application.EndpointParserFunc(vless.Parse), nil, nil,
+		application.EndpointParserFunc(vless.Parse), nil, nil, nil,
 		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
 	)
 	control := &fakeControl{stoppedTUN: application.StoppedTUNStatus{
@@ -697,7 +818,7 @@ func TestControlledStatusShowsConfiguredSelectionAndXrayDifferences(t *testing.T
 		StateFile: filepath.Join(root, "data", "state.json"),
 	})
 	settings := storage.NewConfigStore(filepath.Join(root, "config", "config.json"))
-	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), nil, nil, settings)
+	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), nil, nil, nil, settings)
 	if _, err := service.AddManual("new", cliTestLink); err != nil {
 		t.Fatal(err)
 	}

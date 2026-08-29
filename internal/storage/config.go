@@ -5,16 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-const DefaultPort = 10808
+const (
+	DefaultPort     = 10808
+	DefaultCheckURL = "https://www.gstatic.com/generate_204"
+	maxCheckURLSize = 2048
+)
 
 type Config struct {
 	Port     int    `json:"port"`
 	XrayPath string `json:"xray_path"`
+	CheckURL string `json:"check_url,omitempty"`
 }
 
 type ConfigStore struct {
@@ -26,7 +32,7 @@ func NewConfigStore(path string) *ConfigStore {
 }
 
 func DefaultConfig() Config {
-	return Config{Port: DefaultPort, XrayPath: "xray"}
+	return Config{Port: DefaultPort, XrayPath: "xray", CheckURL: DefaultCheckURL}
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -62,12 +68,12 @@ func (s *ConfigStore) Read() (Config, error) {
 	return LoadConfig(s.path)
 }
 
-func (s *ConfigStore) RuntimeSettings() (int, string, error) {
+func (s *ConfigStore) RuntimeSettings() (int, string, string, error) {
 	config, err := s.Read()
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
-	return config.Port, config.XrayPath, nil
+	return config.Port, config.XrayPath, config.CheckURL, nil
 }
 
 func (s *ConfigStore) SetPort(port int) error {
@@ -79,7 +85,13 @@ func (s *ConfigStore) SetPort(port int) error {
 	if err := config.Validate(); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(config, "", "  ")
+	persisted := config
+	// Keep the new default absent on disk so an older strict reader can still
+	// open configs written only by `luch config set port`.
+	if persisted.CheckURL == DefaultCheckURL {
+		persisted.CheckURL = ""
+	}
+	data, err := json.MarshalIndent(persisted, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
@@ -100,6 +112,32 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsRune(xrayPath, filepath.Separator) && !filepath.IsAbs(xrayPath) {
 		return errors.New("config xray_path must be an executable name or an absolute path")
+	}
+	if err := validateCheckURL(c.CheckURL); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateCheckURL(raw string) error {
+	if len(raw) == 0 {
+		return errors.New("config check_url must not be empty")
+	}
+	if len(raw) > maxCheckURLSize {
+		return fmt.Errorf("config check_url must not exceed %d bytes", maxCheckURLSize)
+	}
+	target, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("config check_url is invalid: %w", err)
+	}
+	if target.Scheme != "https" || target.Host == "" || target.Hostname() == "" || target.Opaque != "" {
+		return errors.New("config check_url must be an absolute HTTPS URL")
+	}
+	if target.User != nil {
+		return errors.New("config check_url must not contain user information")
+	}
+	if target.Fragment != "" {
+		return errors.New("config check_url must not contain a fragment")
 	}
 	return nil
 }

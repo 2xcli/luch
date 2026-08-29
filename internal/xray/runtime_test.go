@@ -77,90 +77,6 @@ exit 64
 	}
 }
 
-func TestRuntimeCheckValidatesQuietlyWithoutStartingAndCleansUp(t *testing.T) {
-	marker := filepath.Join(t.TempDir(), "started")
-	executable := writeFakeXray(t, `#!/bin/sh
-case "$*" in
-  "run -test -c "*)
-    printf 'validated\n'
-    exit 0
-    ;;
-  "run -c "*)
-    touch "`+marker+`"
-    exit 0
-    ;;
-esac
-exit 64
-`)
-	root := t.TempDir()
-	configPath := filepath.Join(root, "runtime", "xray.json")
-	output := &bytes.Buffer{}
-	runtime := NewRuntime(filepath.Dir(configPath), configPath, output, output)
-	runtime.checkPort = func(int) error { return nil }
-	if err := runtime.Check(runtimeEndpoint(), 18080, executable); err != nil {
-		t.Fatal(err)
-	}
-	if output.Len() != 0 {
-		t.Fatalf("quiet check output = %q", output.String())
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("check started Xray: %v", err)
-	}
-	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("check config remained: %v", err)
-	}
-}
-
-func TestRuntimeCheckReturnsBoundedRedactedXrayDiagnostic(t *testing.T) {
-	executable := writeFakeXray(t, `#!/bin/sh
-printf 'synthetic parse failure in %s\n' "$4" >&2
-printf 'uuid 123e4567-e89b-42d3-a456-426614174000\n' >&2
-printf 'key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' >&2
-printf 'link vless://123e4567-e89b-42d3-a456-426614174000@example.test:443?pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' >&2
-exit 1
-`)
-	root := t.TempDir()
-	configPath := filepath.Join(root, "runtime", "xray.json")
-	output := &bytes.Buffer{}
-	runtime := NewRuntime(filepath.Dir(configPath), configPath, output, output)
-	runtime.checkPort = func(int) error { return nil }
-	err := runtime.Check(runtimeEndpoint(), 18080, executable)
-	if err == nil || !strings.Contains(err.Error(), "synthetic parse failure") {
-		t.Fatalf("check error = %v", err)
-	}
-	for _, secret := range []string{configPath, testUUID, testPBK, "vless://"} {
-		if strings.Contains(err.Error(), secret) {
-			t.Fatalf("check error contains %q: %v", secret, err)
-		}
-	}
-	if output.Len() != 0 {
-		t.Fatalf("failed check wrote directly to output: %q", output.String())
-	}
-	if _, statErr := os.Stat(configPath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("check config remained after diagnostic failure: %v", statErr)
-	}
-}
-
-func TestRuntimeCheckBoundsXrayValidationTime(t *testing.T) {
-	executable := writeFakeXray(t, "#!/bin/sh\nwhile :; do sleep 1; done\n")
-	root := t.TempDir()
-	configPath := filepath.Join(root, "runtime", "xray.json")
-	runtime := NewRuntime(filepath.Dir(configPath), configPath, nil, nil)
-	runtime.checkPort = func(int) error { return nil }
-	runtime.validationTimeout = 50 * time.Millisecond
-	started := time.Now()
-	err := runtime.Check(runtimeEndpoint(), 18080, executable)
-	if err == nil || !strings.Contains(err.Error(), "validation timed out") {
-		t.Fatalf("check error = %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("validation timeout took %s", elapsed)
-	}
-	if _, statErr := os.Stat(configPath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("check config remained after timeout: %v", statErr)
-	}
-}
-
 func TestCandidateValidationHonorsOperationContext(t *testing.T) {
 	executable := writeFakeXray(t, "#!/bin/sh\nwhile :; do sleep 1; done\n")
 	root := t.TempDir()
@@ -232,36 +148,6 @@ func TestRuntimeLockRejectsSecondOwner(t *testing.T) {
 	defer unlock()
 	if _, err := acquireRuntimeLock(directory); err == nil || !strings.Contains(err.Error(), "already active") {
 		t.Fatalf("second lock error = %v", err)
-	}
-}
-
-func TestRuntimeCheckDoesNotTouchActiveRuntimeConfig(t *testing.T) {
-	directory := filepath.Join(t.TempDir(), "runtime")
-	configPath := filepath.Join(directory, "xray.json")
-	if err := writePrivateConfig(configPath, []byte("active\n")); err != nil {
-		t.Fatal(err)
-	}
-	unlock, err := acquireRuntimeLock(directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-
-	executable := writeFakeXray(t, "#!/bin/sh\nexit 0\n")
-	runtime := NewRuntime(directory, configPath, nil, nil)
-	runtime.checkPort = func(int) error {
-		t.Fatal("port check ran while runtime lock was held")
-		return nil
-	}
-	if err := runtime.Check(runtimeEndpoint(), 18080, executable); err == nil || !strings.Contains(err.Error(), "already active") {
-		t.Fatalf("check error = %v", err)
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "active\n" {
-		t.Fatalf("active runtime config changed: %q", data)
 	}
 }
 

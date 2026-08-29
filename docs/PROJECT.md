@@ -40,9 +40,19 @@ The main experience is:
 - The initial CLI has no built-in pager. Per-source listing prevents the normal multi-subscription workflow from producing one global endpoint wall.
 - Luch has one proxy endpoint contract: Xray exposes SOCKS5 and HTTP on loopback `127.0.0.1:10808` by default.
 - The listen address is fixed in the initial release. Only the port may be overridden, preventing accidental LAN exposure.
-- Human configuration is optional JSON at `~/.config/luch/config.json`; supported initial keys are `port` and `xray_path`.
+- Human configuration is optional JSON at `~/.config/luch/config.json`;
+  supported keys are `port`, `xray_path`, and optional `check_url`.
 - Xray is discovered from `PATH` unless `xray_path` is configured. Luch does not install or update Xray in the initial release.
 - Direct links are read from stdin, with terminal echo disabled for interactive input. Credentials never belong in command arguments.
+- `luch check` performs a real HTTPS request through an isolated Xray child:
+  no arguments checks the selected server, `SOURCE` checks that source's
+  current servers with at most four workers, and `SOURCE NUMBER` checks one
+  server without selecting it. It is not ICMP, TCP-open-only, or a bandwidth
+  test.
+- The default check target is
+  `https://www.gstatic.com/generate_204`; `check_url` may override it with an
+  absolute HTTPS URL. Output names the contacted host, and Luch sends no
+  endpoint credentials, cookies, or subscription data to that HTTP target.
 - Subscription URLs are read through the same hidden-input boundary. The downloader requests a v2rayN-compatible link list, retains cookies only in memory across bounded redirects, and accepts plain-text or base64 snapshots under strict limits.
 - The initial protocol boundary accepts validated share links, starting with `vless://`; arbitrary complete Xray JSON profiles are not accepted.
 - A running Luch manager exposes a private owner-only Unix control socket for
@@ -82,7 +92,9 @@ luch stop
 luch reload
 luch logs
 luch run
-luch check [<source> <number>]
+luch check
+luch check <source>
+luch check <source> <number>
 luch remove <name>
 luch sub add <name>
 luch sub update <name>
@@ -98,7 +110,21 @@ preserving the active mode. A failed apply returns nonzero and reports the
 stored selection separately from the active server kept or restored by
 rollback.
 
-`luch check` validates the selected endpoint and local Xray prerequisites. `luch check SOURCE NUMBER` validates that endpoint without changing the durable selection. It renders and tests only an owned transient configuration, checks loopback TCP/UDP port availability, never launches the proxy, and never downloads or refreshes a subscription.
+`luch check` tests the selected server. `luch check SOURCE` tests the current
+servers in one source with at most four concurrent probes. `luch check SOURCE
+NUMBER` tests one displayed server. None of these forms changes durable
+selection, refreshes a subscription, uses the configured main proxy port, or
+touches a running normal manager. Each row is based on an isolated Xray child
+and an accepted proxied HTTPS response; successful rows are sorted by measured
+latency and failures follow in source order. The measurement starts with the
+HTTPS request and ends at accepted response headers, so Xray validation and
+startup are excluded. Exit status is zero only when every requested server
+succeeds, one when any probe fails, and two for invalid command usage.
+
+Checking while a normal manager is active is allowed because probes own
+separate ports, files, and processes. Checking while TUN mode is active is
+rejected until the Stage 6 physical-route isolation proof is complete; this
+prevents a probe from accidentally measuring a path through the active TUN.
 
 ## Technical Stack
 
@@ -158,13 +184,22 @@ Use XDG locations, with standard environment-variable overrides:
 
 | Purpose | Default path | Contents |
 | --- | --- | --- |
-| User configuration | `~/.config/luch/config.json` | Optional JSON with `port` and `xray_path` |
+| User configuration | `~/.config/luch/config.json` | Optional JSON with `port`, `xray_path`, and `check_url` |
 | Durable data | `~/.local/share/luch/` | Versioned source, endpoint, and selection data |
 | Persistent state | `~/.local/state/luch/` | Non-secret operational state and diagnostics |
 | Managed runtime assets | `~/.local/lib/luch/` | Optional Luch-managed assets if that feature is approved later |
 | Per-run files | `$XDG_RUNTIME_DIR/luch/` | Generated Xray config, sockets, transient metadata |
 
-If the configuration file does not exist, Luch uses port `10808` and discovers `xray` from `PATH`. Unknown JSON fields and invalid ports are errors rather than silently ignored configuration. Secrets and subscription URLs require restrictive file permissions. Runtime directories and files must not be world-readable.
+If the configuration file does not exist, Luch uses port `10808`, discovers
+`xray` from `PATH`, and checks against
+`https://www.gstatic.com/generate_204`. `check_url` must be an absolute HTTPS
+URL without user information or a fragment. Unknown JSON fields, invalid
+ports, and invalid check targets are errors rather than silently ignored
+configuration. `luch config set port` keeps the default `check_url` absent on
+disk so older strict binaries can still read a default-only config; a custom
+`check_url` must be removed before downgrading to a version that does not know
+that key. Secrets and subscription URLs require restrictive file permissions.
+Runtime directories and files must not be world-readable.
 
 ## Source And Endpoint Model
 
@@ -213,7 +248,22 @@ manager after best-effort verified cleanup if both candidate and restoration
 fail. Status reports network-interface or usable-family changes as degraded
 and requires manual reload rather than mutating routes automatically.
 
-`luch check` shares the runtime lock and preflight path with `luch run`, but stops after `xray run -test`. It removes its private generated configuration before returning and treats an active runtime or occupied port as an error rather than disturbing it.
+`luch check` never uses the configured proxy port, main runtime files, or main
+runtime lock. The collector holds a separate shared mode guard for the whole
+operation; TUN startup requires the exclusive side of that guard before any
+network preparation. This permits checks beside a normal manager while making
+a concurrent TUN start fail safely. The application layer snapshots the
+requested endpoints and schedules at most four immutable probe requests. Each
+probe validates an owner-only
+generated configuration, starts one Xray child on a reserved ephemeral
+loopback port, requires a SOCKS5 handshake, and sends one bounded HTTPS request
+through that proxy with normal certificate verification. Redirects remain
+HTTPS and are capped at three; response headers and body are bounded, and the
+body is not used for latency. Each probe has a 15-second operation deadline.
+Cancellation or completion terminates and reaps the owned process group and
+removes only that probe's private directory. Probe diagnostics are bounded and
+redacted. The workflow never writes catalog state or invokes runtime control
+other than read-only active-mode inspection.
 
 ## Network Contract
 
@@ -221,6 +271,11 @@ and requires manual reload rather than mutating routes automatically.
 - SOCKS5 clients connect directly to that port.
 - HTTP-aware clients may use the HTTP proxy exposed by the generated Xray inbound on the same port.
 - DNS-capable SOCKS clients should use remote resolution, for example the `socks5h` URL scheme where supported.
+- Check probes send the target hostname through the temporary SOCKS5 inbound,
+  perform ordinary end-to-end HTTPS verification, and accept only 2xx final
+  responses. The target can observe the tested server's public egress address.
+  Luch does not change host routes, DNS, firewall, proxy environment, or system
+  proxy settings for a check.
 - Explicit TUN mode keeps loopback and existing more-specific LAN, link-local,
   and other-VPN routes direct. It uses owned split-default routes for each
   usable public address family and binds Xray outbound sockets to the physical
@@ -291,9 +346,20 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 ## Current Implementation Status
 
 - The source tree, command, and stable local Go module identity are named `luch`; repository hosting is independent from internal imports.
-- The command implements manual VLESS management, named subscription add/update/remove, source-first list/use/status, non-mutating endpoint/runtime checks, and foreground `luch run` with the approved `10808` default.
+- The command implements manual VLESS management, named subscription
+  add/update/remove, source-first list/use/status, three-form non-mutating real
+  endpoint checks, and foreground `luch run` with the approved `10808` default.
 - XDG configuration, path resolution, durable catalog storage, private generated Xray configuration, single-run locking, port preflight, Xray validation, signal forwarding, and child exit propagation are implemented.
 - CLI presentation is separated from application workflows through explicit storage, parser, subscription-loader, and runtime ports.
+- Real endpoint checks use an application-owned four-worker collector and a
+  separate Xray probe port. They run one validated isolated Xray and one
+  bounded HTTPS request per endpoint, report safe failure categories, preserve
+  selection and active normal runtime, and reject active TUN until physical
+  route binding is proven. A shared check/exclusive-TUN mode guard prevents a
+  TUN start from racing that inspection. Synthetic SOCKS5/TLS/HTTP tests and a
+  real Xray v26.6.22 VLESS+HTTPS test cover success, invalid credentials, TLS
+  and HTTP failures, TCP-open without SOCKS readiness, deadlines, redaction,
+  and cleanup.
 - Detached `start`, private control status, manual reload with rollback, stop,
   and bounded lifecycle logs are implemented as recorded in
   `docs/04-background-runtime.md`. `use` stores a stable desired selection and
@@ -307,11 +373,13 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   and owner-host smoke remain gated; no helper is installed and the owner's
   host routes have not been changed.
 - Subscription downloads accept HTTPS only, follow at most five validated redirects with an ephemeral cookie jar, use a 20-second total timeout, and enforce 4 MiB, 5,000-entry, and 2,000-supported-endpoint limits. Refresh is atomic and preserves a stable selection when possible.
-- Generated configurations for RAW/TCP, WebSocket, gRPC, HTTPUpgrade, XHTTP, and mKCP were accepted by the locally installed Xray 26.3.27 integration test.
-- The installed Xray 26.3.27 remains valid for normal proxy-mode checks but is
-  intentionally rejected for TUN before helper preparation. Official Xray
-  v26.6.22 and current-source v26.7.28 passed external-FD lifecycle tests in a
-  disposable IPv4/IPv6 network namespace.
+- Generated configurations for RAW/TCP, WebSocket, gRPC, HTTPUpgrade, XHTTP,
+  and mKCP were accepted by the earlier Xray 26.3.27 integration gate.
+- The currently discovered Xray is v26.6.22. It passed normal generated-config,
+  real VLESS+HTTPS check, and external-FD TUN lifecycle tests. The earlier
+  v26.3.27 gate remains evidence for normal-mode compatibility and intentional
+  pre-helper TUN rejection; current-source v26.7.28 also passed the external-FD
+  lifecycle in a disposable IPv4/IPv6 network namespace.
 - Unknown share-link fields and arbitrary JSON-bearing `extra`/`fm` fields are rejected rather than silently discarded or passed into Xray.
 - Legacy source and Git history were intentionally removed for the new repository. Existing user files outside this source tree are not read, migrated, or deleted.
 
@@ -334,7 +402,12 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - End-to-end TUN distribution coverage for TCP, UDP, DNS-path, IPv4, IPv6,
   MTU, and loop-avoidance traffic through a controlled VLESS test server. The
   external-FD lifecycle baseline is already fixed at Xray v26.6.22 or newer.
-- Whether active network health probes and automatic fallback belong in the first stable release; if so, the ordering and retry policy. The implemented `luch check` validates local runtime prerequisites, not remote reachability.
+- Whether a later explicit bandwidth command such as `luch bench` is useful;
+  it is intentionally not part of latency-oriented `luch check`.
+- Whether automatic health monitoring or fallback should ever use check
+  results; no automatic switching policy is currently approved.
+- Active-TUN checks remain deferred until Stage 6 proves that every probe's
+  server connection is bound to the pre-TUN physical path.
 - Exact packaging commands for creating the `luch` group and atomically
   installing/upgrading/removing the capability helper; host installation needs
   a separate confirmation.
@@ -350,7 +423,8 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Source-first `list` and `use SOURCE NUMBER` CLI contract approved.
 - [x] Stopped `use` remains selection-only; running `use` applies the exact
   stable selection through mode-preserving transactional reload and rollback.
-- [x] Optional JSON configuration with `port` and `xray_path` approved.
+- [x] Optional JSON configuration with `port`, `xray_path`, and `check_url`
+  approved.
 - [x] Loopback-only address and share-link-only initial protocol boundary approved.
 - [x] Supervisor-neutral foreground model approved.
 - [x] Detached per-user background manager and private control model approved and implemented.
@@ -370,6 +444,7 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Standalone VLESS rendering and foreground run path implemented and tested.
 - [x] Named VLESS subscription add/update/remove, grouping, selection preservation, and live execution implemented and verified.
 - [x] Application workflows separated from CLI presentation through explicit ports.
-- [x] Non-mutating `luch check [SOURCE NUMBER]` implemented and tested.
+- [x] Non-mutating `luch check`, `luch check SOURCE`, and `luch check SOURCE
+  NUMBER` implemented with bounded real Xray+HTTPS probes and tested.
 - [x] Approved core redesign implemented and verified; deferred features remain explicitly out of the first repository milestone.
 - [x] README status warning removed after the documented standalone run target was verified.

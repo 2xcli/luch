@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"luch/internal/application"
 	"luch/internal/domain"
@@ -505,7 +509,7 @@ func (a *App) config(args []string) error {
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(a.out, "Port: %d\nXray: %s\n", settings.Port, settings.XrayPath)
+		_, err = fmt.Fprintf(a.out, "Port: %d\nXray: %s\nCheck target: %s\n", settings.Port, settings.XrayPath, settings.CheckURL)
 		return err
 	}
 	if len(args) == 3 && args[0] == "set" && args[1] == "port" {
@@ -524,28 +528,59 @@ func (a *App) config(args []string) error {
 
 func (a *App) check(args []string) error {
 	var (
-		result application.CheckResult
-		err    error
+		summary application.CheckSummary
+		err     error
 	)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	switch len(args) {
 	case 0:
-		result, err = a.service.CheckSelected()
+		summary, err = a.service.CheckSelected(ctx, a.control)
+	case 1:
+		summary, err = a.service.CheckSource(ctx, args[0], a.control)
 	case 2:
 		number, numberErr := positiveNumber(args[1])
 		if numberErr != nil {
 			return numberErr
 		}
-		result, err = a.service.CheckEndpoint(args[0], number)
+		summary, err = a.service.CheckEndpoint(ctx, args[0], number, a.control)
 	default:
-		return usage("usage: luch check [SOURCE NUMBER]")
+		return usage("usage: luch check [SOURCE [NUMBER]]")
 	}
-	if err != nil {
+	if len(summary.Results) == 0 {
 		return err
 	}
-	_, err = fmt.Fprintf(a.out,
-		"Checked [%s] %s.\nXray: %s configuration valid\nProxy: %s available\n",
-		result.Selection.Source, result.Selection.Name, result.XrayPath, result.ProxyAddress,
-	)
+	if printErr := a.printCheckSummary(summary); printErr != nil {
+		return printErr
+	}
+	return err
+}
+
+func (a *App) printCheckSummary(summary application.CheckSummary) error {
+	if _, err := fmt.Fprintf(a.out, "Target: %s\n", summary.TargetHost); err != nil {
+		return err
+	}
+	writer := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(writer, "#\tSERVER\tSTATUS\tLATENCY/FAILURE"); err != nil {
+		return err
+	}
+	for _, result := range summary.Results {
+		detail := string(result.Failure)
+		if result.Status == application.ProbeStatusReady {
+			latency := result.Latency.Round(time.Millisecond)
+			if result.Latency > 0 && latency == 0 {
+				latency = time.Millisecond
+			}
+			detail = latency.String()
+		}
+		if _, err := fmt.Fprintf(writer, "%d\t[%s] %s\t%s\t%s\n", result.Number, result.Source, result.Name, result.Status, detail); err != nil {
+			return err
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(a.out, "Ready: %d; failed: %d.\n", summary.Succeeded, summary.Failed)
 	return err
 }
 
@@ -686,8 +721,9 @@ Available commands:
   luch stop                 stop the running Luch manager
   luch reload               apply selected server and runtime settings
   luch logs                 show bounded lifecycle diagnostics
-  luch check                check the selected endpoint and local runtime
-  luch check SOURCE NUMBER  check an endpoint without selecting it
+  luch check                test the selected server through Xray and HTTPS
+  luch check SOURCE         test every server in a source
+  luch check SOURCE NUMBER  test one server without selecting it
   luch run                  run Xray in the foreground
   luch config show          show effective runtime configuration
   luch config set port N    set the local proxy port

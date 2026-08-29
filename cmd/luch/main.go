@@ -51,11 +51,13 @@ func buildProgram() (*program, error) {
 		return nil, err
 	}
 	settings := storage.NewConfigStore(paths.ConfigFile)
+	runtime := xray.NewRuntime(paths.RuntimeDir, paths.XrayConfig, os.Stdout, os.Stderr)
 	service := application.NewService(
 		storage.NewStore(paths),
 		application.EndpointParserFunc(vless.Parse),
 		subscription.NewLoader(),
-		xray.NewRuntime(paths.RuntimeDir, paths.XrayConfig, os.Stdout, os.Stderr),
+		runtime,
+		runtime,
 		settings,
 	)
 	control := background.NewController(paths, service, os.Stdout, os.Stderr)

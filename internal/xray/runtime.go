@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,8 @@ type Runtime struct {
 	lookPath          func(string) (string, error)
 	checkPort         func(int) error
 	validationTimeout time.Duration
+	probeReadyTimeout time.Duration
+	probeTLSConfig    *tls.Config
 }
 
 // Lease owns the single-runtime lock for one foreground or background manager.
@@ -95,6 +98,7 @@ func NewRuntime(runtimeDir, configPath string, stdout, stderr io.Writer) *Runtim
 		lookPath:          exec.LookPath,
 		checkPort:         checkLoopbackPort,
 		validationTimeout: validationTimeout,
+		probeReadyTimeout: probeReadinessTimeout,
 	}
 }
 
@@ -112,17 +116,6 @@ func (r *Runtime) Run(endpoint domain.Endpoint, localPort int, configuredPath st
 		return err
 	}
 	return waitSessionWithSignals(session)
-}
-
-// Check validates one endpoint and the local runtime prerequisites without
-// launching the proxy or changing durable state.
-func (r *Runtime) Check(endpoint domain.Endpoint, localPort int, configuredPath string) error {
-	lease, err := r.Acquire()
-	if err != nil {
-		return err
-	}
-	defer lease.Close()
-	return lease.ValidateCandidateContext(context.Background(), endpoint, localPort, configuredPath, 0)
 }
 
 func (r *Runtime) Acquire() (*Lease, error) {
@@ -667,11 +660,11 @@ func verifyUnprivilegedExecutable(path string) error {
 		return errors.New("Xray executable is not a regular file")
 	}
 	if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
-		return errors.New("Xray executable must not have setuid or setgid bits in TUN mode")
+		return errors.New("Xray executable must not have setuid or setgid bits")
 	}
 	size, err := unix.Getxattr(path, "security.capability", nil)
 	if err == nil && size > 0 {
-		return errors.New("Xray executable must not have file capabilities in TUN mode")
+		return errors.New("Xray executable must not have file capabilities")
 	}
 	if err != nil && !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) {
 		return fmt.Errorf("inspect Xray executable capabilities: %w", err)

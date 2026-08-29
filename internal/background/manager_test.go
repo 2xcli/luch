@@ -23,6 +23,30 @@ import (
 	"luch/internal/xray"
 )
 
+func TestTUNManagerRejectsStartWhileCheckGuardIsHeld(t *testing.T) {
+	fixture := newBackgroundFixture(t, "one.example", freePort(t))
+	checkRuntime := xray.NewRuntime(fixture.paths.RuntimeDir, fixture.paths.XrayConfig, nil, nil)
+	guard, err := checkRuntime.AcquireCheckGuard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	backend := &fakeTUNBackend{}
+	runtime := xray.NewRuntime(fixture.paths.RuntimeDir, fixture.paths.XrayConfig, nil, nil)
+	manager := &manager{
+		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
+		mode: application.RuntimeModeTUN, tunBackend: backend,
+	}
+	var response controlResponse
+	err = manager.serve(func(value controlResponse) { response = value })
+	if err == nil || !strings.Contains(err.Error(), "server checks are active") || backend.prepareCalls != 0 {
+		t.Fatalf("TUN start error=%v prepare_calls=%d", err, backend.prepareCalls)
+	}
+	if response.OK || !strings.Contains(response.Error, "server checks are active") {
+		t.Fatalf("readiness response = %+v", response)
+	}
+}
+
 func TestTUNManagerReportsPreflightFailureBeforeRuntimeMutation(t *testing.T) {
 	fixture := newBackgroundFixture(t, "one.example", freePort(t))
 	runtime := xray.NewRuntime(fixture.paths.RuntimeDir, fixture.paths.XrayConfig, nil, nil)
@@ -703,7 +727,7 @@ func newBackgroundFixture(t *testing.T, address string, port int) *backgroundFix
 	settings := storage.NewConfigStore(paths.ConfigFile)
 	store := storage.NewStore(paths)
 	runtime := xray.NewRuntime(paths.RuntimeDir, paths.XrayConfig, nil, nil)
-	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), nil, runtime, settings)
+	service := application.NewService(store, application.EndpointParserFunc(vless.Parse), nil, runtime, runtime, settings)
 	if _, err := service.AddManual("one", testLink(address, "one")); err != nil {
 		t.Fatal(err)
 	}
