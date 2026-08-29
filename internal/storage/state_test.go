@@ -1,12 +1,29 @@
 package storage
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"luch/internal/domain"
 )
+
+func TestStateCompatibilityBoundaryKeepsVersionOneAndRejectsUnknown(t *testing.T) {
+	baseline := stateDTO{Version: 1, Sources: []sourceDTO{{Name: domain.ManualSource, Kind: string(domain.SourceManual), Endpoints: []endpointDTO{}}}}
+	migrated, err := migrateState(baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(baseline)
+	after, _ := json.Marshal(migrated)
+	if string(before) != string(after) {
+		t.Fatalf("version 1 migration changed state: before=%s after=%s", before, after)
+	}
+	if _, err := migrateState(stateDTO{Version: 2}); err == nil {
+		t.Fatal("unknown future state version was accepted")
+	}
+}
 
 func testStore(t *testing.T) (*Store, Paths) {
 	t.Helper()

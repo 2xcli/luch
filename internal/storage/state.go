@@ -12,7 +12,7 @@ import (
 	"luch/internal/domain"
 )
 
-const stateVersion = 1
+const currentStateVersion = 1
 
 type Store struct {
 	paths Paths
@@ -120,8 +120,9 @@ func (s *Store) loadUnlocked() (domain.Catalog, error) {
 		}
 		return domain.Catalog{}, fmt.Errorf("decode state: %w", err)
 	}
-	if dto.Version != stateVersion {
-		return domain.Catalog{}, fmt.Errorf("unsupported state version %d", dto.Version)
+	dto, err = migrateState(dto)
+	if err != nil {
+		return domain.Catalog{}, err
 	}
 	catalog := fromDTO(dto)
 	if err := catalog.Validate(); err != nil {
@@ -212,7 +213,7 @@ func writeAtomic(path string, data []byte, mode os.FileMode) (retErr error) {
 }
 
 func toDTO(catalog domain.Catalog) stateDTO {
-	dto := stateDTO{Version: stateVersion, Sources: make([]sourceDTO, 0, len(catalog.Sources))}
+	dto := stateDTO{Version: currentStateVersion, Sources: make([]sourceDTO, 0, len(catalog.Sources))}
 	if catalog.Selected != nil {
 		dto.Selected = &selectionDTO{Source: catalog.Selected.Source, EndpointID: catalog.Selected.EndpointID}
 	}
@@ -229,6 +230,18 @@ func toDTO(catalog domain.Catalog) stateDTO {
 		dto.Sources = append(dto.Sources, sourceValue)
 	}
 	return dto
+}
+
+// migrateState is the single compatibility boundary for future sequential
+// catalog migrations. Version 1 is the current baseline and is returned
+// unchanged; newer or unknown historical versions fail without rewriting it.
+func migrateState(dto stateDTO) (stateDTO, error) {
+	switch dto.Version {
+	case currentStateVersion:
+		return dto, nil
+	default:
+		return stateDTO{}, fmt.Errorf("unsupported state version %d", dto.Version)
+	}
 }
 
 func fromDTO(dto stateDTO) domain.Catalog {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"luch/internal/domain"
 	"luch/internal/protocol/vless"
@@ -22,17 +23,29 @@ type logConfig struct {
 }
 
 type inbound struct {
-	Tag      string          `json:"tag"`
-	Listen   string          `json:"listen"`
-	Port     int             `json:"port"`
-	Protocol string          `json:"protocol"`
-	Settings inboundSettings `json:"settings"`
+	Tag      string `json:"tag"`
+	Listen   string `json:"listen,omitempty"`
+	Port     int    `json:"port,omitempty"`
+	Protocol string `json:"protocol"`
+	Settings any    `json:"settings"`
 }
 
-type inboundSettings struct {
+type socksInboundSettings struct {
 	Auth string `json:"auth"`
 	UDP  bool   `json:"udp"`
 	IP   string `json:"ip"`
+}
+
+type tunInboundSettings struct {
+	Name                   string `json:"name"`
+	MTU                    int    `json:"mtu"`
+	AutoOutboundsInterface string `json:"autoOutboundsInterface"`
+}
+
+type TUNRenderOptions struct {
+	InterfaceName     string
+	MTU               int
+	PhysicalInterface string
 }
 
 type outbound struct {
@@ -109,6 +122,19 @@ type xhttpSettings struct {
 
 // Render produces the complete minimal Xray configuration for one endpoint.
 func Render(endpoint domain.Endpoint, localPort int) ([]byte, error) {
+	return render(endpoint, localPort, nil)
+}
+
+// RenderTUN produces the normal loopback proxy plus one externally managed TUN
+// inbound. It renders no system routes, interface addresses, or DNS mutation.
+func RenderTUN(endpoint domain.Endpoint, localPort int, options TUNRenderOptions) ([]byte, error) {
+	if err := validateTUNRenderOptions(options); err != nil {
+		return nil, err
+	}
+	return render(endpoint, localPort, &options)
+}
+
+func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions) ([]byte, error) {
 	if localPort < 1 || localPort > 65535 {
 		return nil, errors.New("local proxy port must be between 1 and 65535")
 	}
@@ -124,15 +150,27 @@ func Render(endpoint domain.Endpoint, localPort int) ([]byte, error) {
 		return nil, err
 	}
 
+	inbounds := []inbound{{
+		Tag:      "local",
+		Listen:   "127.0.0.1",
+		Port:     localPort,
+		Protocol: "socks",
+		Settings: socksInboundSettings{Auth: "noauth", UDP: true, IP: "127.0.0.1"},
+	}}
+	if tunOptions != nil {
+		inbounds = append(inbounds, inbound{
+			Tag:      "tun",
+			Protocol: "tun",
+			Settings: tunInboundSettings{
+				Name: tunOptions.InterfaceName, MTU: tunOptions.MTU,
+				AutoOutboundsInterface: tunOptions.PhysicalInterface,
+			},
+		})
+	}
+
 	result := document{
-		Log: logConfig{LogLevel: "warning"},
-		Inbounds: []inbound{{
-			Tag:      "local",
-			Listen:   "127.0.0.1",
-			Port:     localPort,
-			Protocol: "socks",
-			Settings: inboundSettings{Auth: "noauth", UDP: true, IP: "127.0.0.1"},
-		}},
+		Log:      logConfig{LogLevel: "warning"},
+		Inbounds: inbounds,
 		Outbounds: []outbound{{
 			Tag:      "proxy",
 			Protocol: "vless",
@@ -148,6 +186,41 @@ func Render(endpoint domain.Endpoint, localPort int) ([]byte, error) {
 		return nil, fmt.Errorf("encode Xray configuration: %w", err)
 	}
 	return append(data, '\n'), nil
+}
+
+func validateTUNRenderOptions(options TUNRenderOptions) error {
+	if err := validateInterfaceName(options.InterfaceName, "TUN interface"); err != nil {
+		return err
+	}
+	if err := validateInterfaceName(options.PhysicalInterface, "physical outbound interface"); err != nil {
+		return err
+	}
+	if options.InterfaceName == options.PhysicalInterface {
+		return errors.New("physical outbound interface cannot be the TUN interface")
+	}
+	if options.MTU < 576 || options.MTU > 9000 {
+		return errors.New("TUN MTU must be between 576 and 9000")
+	}
+	return nil
+}
+
+func validateInterfaceName(name, label string) error {
+	if name == "" || name != strings.TrimSpace(name) {
+		return fmt.Errorf("%s is required", label)
+	}
+	if len(name) > 15 {
+		return fmt.Errorf("%s name is too long", label)
+	}
+	for _, character := range name {
+		if (character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') ||
+			character == '_' || character == '-' || character == '.' {
+			continue
+		}
+		return fmt.Errorf("%s name contains unsupported characters", label)
+	}
+	return nil
 }
 
 func renderStream(config vless.Config) (streamSettings, error) {

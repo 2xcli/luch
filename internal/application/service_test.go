@@ -78,6 +78,37 @@ func TestCheckEndpointDoesNotChangeSelection(t *testing.T) {
 	}
 }
 
+func TestRuntimeTargetExpectedRejectsConcurrentSelectionChange(t *testing.T) {
+	service, _ := newService(t, nil)
+	oneLink := strings.Replace(applicationTestLink, "#Secret", "#one", 1)
+	if _, err := service.AddManual("one", oneLink); err != nil {
+		t.Fatal(err)
+	}
+	twoLink := strings.Replace(applicationTestLink, "example.com", "two.example", 1)
+	twoLink = strings.Replace(twoLink, "#Secret", "#two", 1)
+	if _, err := service.AddManual("two", twoLink); err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.Use("manual", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.Use("manual", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RuntimeTargetExpected(first.EndpointID); err == nil {
+		t.Fatal("stale expected endpoint identity was accepted")
+	}
+	target, err := service.RuntimeTargetExpected(second.EndpointID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.Selection.EndpointID != second.EndpointID || target.Selection.Name != "two" {
+		t.Fatalf("expected runtime target = %+v", target.Selection)
+	}
+}
+
 func TestRunNotifiesBeforeStartingRuntime(t *testing.T) {
 	events := []string{}
 	runtime := &recordingRuntime{events: &events}

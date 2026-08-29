@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,12 +12,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode"
+
+	"golang.org/x/sys/unix"
 
 	"luch/internal/domain"
 )
@@ -27,12 +32,14 @@ const (
 	diagnosticOutputLimit  = 4 << 10
 	diagnosticLineLimit    = 20
 	validationTimeout      = 10 * time.Second
+	minimumTUNXrayVersion  = "26.6.22"
 )
 
 var (
 	diagnosticUUIDPattern  = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b`)
 	diagnosticVLESSPattern = regexp.MustCompile(`(?i)vless://[^\s"'<>]+`)
 	diagnosticTokenPattern = regexp.MustCompile(`\b[A-Za-z0-9_-]{24,}\b`)
+	xrayVersionPattern     = regexp.MustCompile(`(?m)^Xray ([0-9]+)\.([0-9]+)\.([0-9]+)\b`)
 )
 
 // Runtime owns only the Xray child processes and transient files it creates.
@@ -115,7 +122,7 @@ func (r *Runtime) Check(endpoint domain.Endpoint, localPort int, configuredPath 
 		return err
 	}
 	defer lease.Close()
-	return lease.ValidateCandidate(endpoint, localPort, configuredPath, 0)
+	return lease.ValidateCandidateContext(context.Background(), endpoint, localPort, configuredPath, 0)
 }
 
 func (r *Runtime) Acquire() (*Lease, error) {
@@ -127,19 +134,254 @@ func (r *Runtime) Acquire() (*Lease, error) {
 }
 
 func (l *Lease) Start(endpoint domain.Endpoint, localPort int, configuredPath string, quietValidation bool) (*Session, error) {
-	return l.start(endpoint, localPort, configuredPath, quietValidation, true)
+	return l.StartContext(context.Background(), endpoint, localPort, configuredPath, quietValidation)
+}
+
+func (l *Lease) StartContext(
+	ctx context.Context,
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	quietValidation bool,
+) (*Session, error) {
+	return l.start(ctx, endpoint, localPort, configuredPath, quietValidation, true)
 }
 
 // StartValidated starts a candidate already checked through ValidateCandidate.
 // It is used only while the same lease retains the candidate values across a
 // transactional reload.
 func (l *Lease) StartValidated(endpoint domain.Endpoint, localPort int, configuredPath string) (*Session, error) {
-	return l.start(endpoint, localPort, configuredPath, true, false)
+	return l.StartValidatedContext(context.Background(), endpoint, localPort, configuredPath)
 }
 
-func (l *Lease) start(endpoint domain.Endpoint, localPort int, configuredPath string, quietValidation, validate bool) (*Session, error) {
+func (l *Lease) StartValidatedContext(
+	ctx context.Context,
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+) (*Session, error) {
+	return l.start(ctx, endpoint, localPort, configuredPath, true, false)
+}
+
+// ValidateTUNCandidate validates a TUN candidate without opening a TUN device
+// or starting the proxy. Xray's convert command checks the schema because its
+// run -test command opens the TUN inbound and requires the real descriptor.
+func (l *Lease) ValidateTUNCandidate(
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	options TUNRenderOptions,
+	activePort int,
+) error {
+	return l.ValidateTUNCandidateContext(
+		context.Background(), endpoint, localPort, configuredPath, options, activePort,
+	)
+}
+
+func (l *Lease) ValidateTUNCandidateContext(
+	ctx context.Context,
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	options TUNRenderOptions,
+	activePort int,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return errors.New("Xray runtime lease is closed")
+	}
+	l.mu.Unlock()
+	r := l.runtime
+	data, err := RenderTUN(endpoint, localPort, options)
+	if err != nil {
+		return err
+	}
+	executable, err := r.lookPath(configuredPath)
+	if err != nil {
+		return fmt.Errorf("find Xray executable %q: %w", configuredPath, err)
+	}
+	if err := verifyUnprivilegedExecutable(executable); err != nil {
+		return err
+	}
+	if err := r.validateTUNVersion(ctx, executable, withoutProxyVariables(r.environ())); err != nil {
+		return err
+	}
+	if localPort != activePort {
+		if err := r.checkPort(localPort); err != nil {
+			return err
+		}
+	}
+	return r.validateTUNSchema(ctx, executable, withoutProxyVariables(r.environ()), data)
+}
+
+func (r *Runtime) validateTUNVersion(ctx context.Context, executable string, environment []string) error {
+	diagnostic := &tailBuffer{limit: diagnosticCaptureLimit}
+	command := r.command(executable, environment, "version")
+	command.Stdout = diagnostic
+	command.Stderr = diagnostic
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("start Xray version check: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("Xray version check failed: %w", err)
+		}
+	case <-time.After(r.validationTimeout):
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("Xray version check timed out after %s", r.validationTimeout)
+	case <-ctx.Done():
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("Xray version check canceled: %w", ctx.Err())
+	}
+	version, ok := parseXrayVersion(diagnostic.String())
+	if !ok {
+		return errors.New("Xray version output is unsupported for TUN compatibility checks")
+	}
+	minimum, _ := parseXrayVersion("Xray " + minimumTUNXrayVersion)
+	if compareVersion(version, minimum) < 0 {
+		return fmt.Errorf(
+			"Xray %d.%d.%d does not support Linux external TUN descriptors; version %s or newer is required",
+			version[0], version[1], version[2], minimumTUNXrayVersion,
+		)
+	}
+	return nil
+}
+
+func parseXrayVersion(output string) ([3]int, bool) {
+	match := xrayVersionPattern.FindStringSubmatch(output)
+	if len(match) != 4 {
+		return [3]int{}, false
+	}
+	var version [3]int
+	for index := range version {
+		value, err := strconv.Atoi(match[index+1])
+		if err != nil || value < 0 {
+			return [3]int{}, false
+		}
+		version[index] = value
+	}
+	return version, true
+}
+
+func compareVersion(left, right [3]int) int {
+	for index := range left {
+		if left[index] < right[index] {
+			return -1
+		}
+		if left[index] > right[index] {
+			return 1
+		}
+	}
+	return 0
+}
+
+// StartTUN consumes descriptor, starts Xray with it as fd 3, and keeps the
+// child-creating Linux thread alive until Xray has been reaped.
+func (l *Lease) StartTUN(
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	options TUNRenderOptions,
+	descriptor *os.File,
+) (*Session, error) {
+	return l.StartTUNContext(context.Background(), endpoint, localPort, configuredPath, options, descriptor)
+}
+
+func (l *Lease) StartTUNContext(
+	ctx context.Context,
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	options TUNRenderOptions,
+	descriptor *os.File,
+) (*Session, error) {
+	if descriptor == nil {
+		return nil, errors.New("TUN descriptor is required")
+	}
+	consumed := false
+	defer func() {
+		if !consumed {
+			_ = descriptor.Close()
+		}
+	}()
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if l.closed {
+		return nil, errors.New("Xray runtime lease is closed")
+	}
+	if l.session != nil {
+		return nil, errors.New("Xray session is already active")
+	}
+	r := l.runtime
+	data, err := RenderTUN(endpoint, localPort, options)
+	if err != nil {
+		return nil, err
+	}
+	executable, err := r.lookPath(configuredPath)
+	if err != nil {
+		return nil, fmt.Errorf("find Xray executable %q: %w", configuredPath, err)
+	}
+	if err := verifyUnprivilegedExecutable(executable); err != nil {
+		return nil, err
+	}
+	if err := r.checkPort(localPort); err != nil {
+		return nil, err
+	}
+	if err := writePrivateConfig(r.configPath, data); err != nil {
+		return nil, err
+	}
+	environment := withTUNDescriptorEnvironment(withoutProxyVariables(r.environ()))
+	command := r.command(executable, environment, "run", "-c", r.configPath)
+	command.ExtraFiles = []*os.File{descriptor}
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	session := &Session{command: command, done: make(chan struct{})}
+	started := make(chan error, 1)
+	consumed = true
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		startErr := command.Start()
+		_ = descriptor.Close()
+		started <- startErr
+		if startErr != nil {
+			return
+		}
+		l.completeSession(session, command.Wait())
+	}()
+	if err := <-started; err != nil {
+		_ = os.Remove(r.configPath)
+		return nil, fmt.Errorf("start Xray: %w", err)
+	}
+	l.session = session
+	return session, nil
+}
+
+func (l *Lease) start(
+	ctx context.Context,
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	quietValidation, validate bool,
+) (*Session, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if l.closed {
 		return nil, errors.New("Xray runtime lease is closed")
 	}
@@ -163,7 +405,7 @@ func (l *Lease) start(endpoint domain.Endpoint, localPort int, configuredPath st
 	}
 	environment := withoutProxyVariables(r.environ())
 	if validate {
-		if err := r.validate(executable, environment, r.configPath, data, quietValidation); err != nil {
+		if err := r.validate(ctx, executable, environment, r.configPath, data, quietValidation); err != nil {
 			_ = os.Remove(r.configPath)
 			return nil, err
 		}
@@ -177,22 +419,39 @@ func (l *Lease) start(endpoint domain.Endpoint, localPort int, configuredPath st
 	session := &Session{command: command, done: make(chan struct{})}
 	l.session = session
 	go func() {
-		result := processResult(command.Wait())
-		_ = os.Remove(r.configPath)
-		session.mu.Lock()
-		session.result = result
-		session.mu.Unlock()
-		l.mu.Lock()
-		if l.session == session {
-			l.session = nil
-		}
-		l.mu.Unlock()
-		close(session.done)
+		l.completeSession(session, command.Wait())
 	}()
 	return session, nil
 }
 
+func (l *Lease) completeSession(session *Session, waitErr error) {
+	result := processResult(waitErr)
+	_ = os.Remove(l.runtime.configPath)
+	session.mu.Lock()
+	session.result = result
+	session.mu.Unlock()
+	l.mu.Lock()
+	if l.session == session {
+		l.session = nil
+	}
+	l.mu.Unlock()
+	close(session.done)
+}
+
 func (l *Lease) ValidateCandidate(endpoint domain.Endpoint, localPort int, configuredPath string, activePort int) error {
+	return l.ValidateCandidateContext(context.Background(), endpoint, localPort, configuredPath, activePort)
+}
+
+func (l *Lease) ValidateCandidateContext(
+	ctx context.Context,
+	endpoint domain.Endpoint,
+	localPort int,
+	configuredPath string,
+	activePort int,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -219,7 +478,7 @@ func (l *Lease) ValidateCandidate(endpoint domain.Endpoint, localPort int, confi
 	}
 	defer cleanup()
 	environment := withoutProxyVariables(r.environ())
-	return r.validate(executable, environment, configPath, data, true)
+	return r.validate(ctx, executable, environment, configPath, data, true)
 }
 
 func (l *Lease) Close() error {
@@ -238,6 +497,13 @@ func (l *Lease) Close() error {
 
 func (s *Session) Done() <-chan struct{} {
 	return s.done
+}
+
+func (s *Session) PID() int {
+	if s == nil || s.command == nil || s.command.Process == nil {
+		return 0
+	}
+	return s.command.Process.Pid
 }
 
 func (s *Session) Wait() error {
@@ -260,6 +526,10 @@ func (s *Session) Signal(signal syscall.Signal) error {
 }
 
 func (s *Session) Stop(timeout time.Duration) error {
+	return s.StopContext(context.Background(), timeout)
+}
+
+func (s *Session) StopContext(ctx context.Context, timeout time.Duration) error {
 	select {
 	case <-s.done:
 		return nil
@@ -281,10 +551,23 @@ func (s *Session) Stop(timeout time.Duration) error {
 		}
 		<-s.done
 		return nil
+	case <-ctx.Done():
+		if err := syscall.Kill(-s.command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return errors.Join(ctx.Err(), fmt.Errorf("kill Xray after operation deadline: %w", err))
+		}
+		<-s.done
+		return ctx.Err()
 	}
 }
 
-func (r *Runtime) validate(executable string, environment []string, configPath string, config []byte, quiet bool) error {
+func (r *Runtime) validate(
+	ctx context.Context,
+	executable string,
+	environment []string,
+	configPath string,
+	config []byte,
+	quiet bool,
+) error {
 	command := r.command(executable, environment, "run", "-test", "-c", configPath)
 	var diagnostic *tailBuffer
 	if quiet {
@@ -305,6 +588,10 @@ func (r *Runtime) validate(executable string, environment []string, configPath s
 		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		<-done
 		return fmt.Errorf("Xray configuration validation timed out after %s", r.validationTimeout)
+	case <-ctx.Done():
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("Xray configuration validation canceled: %w", ctx.Err())
 	}
 	if runErr != nil {
 		if diagnostic != nil {
@@ -315,6 +602,93 @@ func (r *Runtime) validate(executable string, environment []string, configPath s
 		return fmt.Errorf("Xray rejected generated configuration: %w", runErr)
 	}
 	return nil
+}
+
+func (r *Runtime) validateTUNSchema(ctx context.Context, executable string, environment []string, config []byte) error {
+	configPath, cleanupConfig, err := writePrivateCandidate(r.runtimeDir, config)
+	if err != nil {
+		return err
+	}
+	defer cleanupConfig()
+	protobuf, err := os.CreateTemp(r.runtimeDir, ".candidate-*.pb")
+	if err != nil {
+		return fmt.Errorf("create temporary Xray schema output: %w", err)
+	}
+	protobufPath := protobuf.Name()
+	if err := protobuf.Close(); err != nil {
+		_ = os.Remove(protobufPath)
+		return fmt.Errorf("close temporary Xray schema output: %w", err)
+	}
+	if err := os.Remove(protobufPath); err != nil {
+		return fmt.Errorf("prepare temporary Xray schema output: %w", err)
+	}
+	defer os.Remove(protobufPath)
+
+	diagnostic := &tailBuffer{limit: diagnosticCaptureLimit}
+	command := r.command(executable, environment, "convert", "pb", "-outpbfile", protobufPath, configPath)
+	command.Stdout = diagnostic
+	command.Stderr = diagnostic
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("start Xray TUN schema validation: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	select {
+	case runErr := <-done:
+		if runErr == nil {
+			info, statErr := os.Stat(protobufPath)
+			if statErr != nil || !info.Mode().IsRegular() {
+				return errors.New("Xray TUN schema validation produced no regular output")
+			}
+			return nil
+		}
+		if detail := sanitizeXrayDiagnostic(diagnostic.String(), configPath, config); detail != "" {
+			return fmt.Errorf("Xray rejected generated TUN configuration: %w: %s", runErr, detail)
+		}
+		return fmt.Errorf("Xray rejected generated TUN configuration: %w", runErr)
+	case <-time.After(r.validationTimeout):
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("Xray TUN schema validation timed out after %s", r.validationTimeout)
+	case <-ctx.Done():
+		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("Xray TUN schema validation canceled: %w", ctx.Err())
+	}
+}
+
+func verifyUnprivilegedExecutable(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("inspect Xray executable: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("Xray executable is not a regular file")
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return errors.New("Xray executable must not have setuid or setgid bits in TUN mode")
+	}
+	size, err := unix.Getxattr(path, "security.capability", nil)
+	if err == nil && size > 0 {
+		return errors.New("Xray executable must not have file capabilities in TUN mode")
+	}
+	if err != nil && !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) {
+		return fmt.Errorf("inspect Xray executable capabilities: %w", err)
+	}
+	return nil
+}
+
+func withTUNDescriptorEnvironment(environment []string) []string {
+	result := make([]string, 0, len(environment)+1)
+	for _, entry := range environment {
+		key, _, found := strings.Cut(entry, "=")
+		if found && (key == "XRAY_TUN_FD" || key == "xray.tun.fd") {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return append(result, "XRAY_TUN_FD=3")
 }
 
 type tailBuffer struct {

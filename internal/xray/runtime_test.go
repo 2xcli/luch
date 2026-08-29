@@ -3,10 +3,13 @@ package xray
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -158,6 +161,29 @@ func TestRuntimeCheckBoundsXrayValidationTime(t *testing.T) {
 	}
 }
 
+func TestCandidateValidationHonorsOperationContext(t *testing.T) {
+	executable := writeFakeXray(t, "#!/bin/sh\nwhile :; do sleep 1; done\n")
+	root := t.TempDir()
+	configPath := filepath.Join(root, "runtime", "xray.json")
+	runtime := NewRuntime(filepath.Dir(configPath), configPath, nil, nil)
+	runtime.checkPort = func(int) error { return nil }
+	lease, err := runtime.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err = lease.ValidateCandidateContext(ctx, runtimeEndpoint(), 18080, executable, 0)
+	if err == nil || !strings.Contains(err.Error(), "validation canceled") {
+		t.Fatalf("context validation error = %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("context cancellation took %s", elapsed)
+	}
+}
+
 func TestXrayDiagnosticIsTerminalSafeAndLimited(t *testing.T) {
 	config := []byte(`{"id":"123e4567-e89b-42d3-a456-426614174000","password":"private-value"}`)
 	raw := "\x1b[31m" + strings.Repeat("failure ", 900) + "private-value\n"
@@ -252,6 +278,270 @@ func TestRuntimeRejectsOccupiedTCPPortBeforeStartingXray(t *testing.T) {
 	}
 }
 
+func TestLeaseTUNValidatesSchemaPassesDescriptorAndSanitizesEnvironment(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "tun-started")
+	executable := writeFakeXray(t, `#!/bin/sh
+if [ "$1" = "version" ]; then printf 'Xray 26.6.22 (synthetic)\n'; exit 0; fi
+if [ "$1" = "convert" ]; then
+  output=""
+  previous=""
+  for argument in "$@"; do
+    if [ "$previous" = "-outpbfile" ]; then output="$argument"; fi
+    previous="$argument"
+  done
+  [ -n "$output" ] || exit 70
+  printf 'validated' > "$output"
+  exit 0
+fi
+if [ "$XRAY_TUN_FD" != "3" ] || [ ! -e /proc/self/fd/3 ]; then exit 71; fi
+if [ -n "$HTTP_PROXY$ALL_PROXY" ]; then exit 72; fi
+printf 'started' > "`+marker+`"
+trap 'exit 0' TERM INT
+while :; do sleep 1; done
+`)
+	root := t.TempDir()
+	configPath := filepath.Join(root, "runtime", "xray.json")
+	runtime := NewRuntime(filepath.Dir(configPath), configPath, nil, nil)
+	runtime.checkPort = func(int) error { return nil }
+	runtime.environ = func() []string {
+		return []string{"PATH=/bin:/usr/bin", "HTTP_PROXY=http://proxy", "XRAY_TUN_FD=99"}
+	}
+	lease, err := runtime.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	options := TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"}
+	if err := lease.ValidateTUNCandidate(runtimeEndpoint(), 18080, executable, options, 0); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, peer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	session, err := lease.StartTUN(runtimeEndpoint(), 18080, executable, options, descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = session.Stop(time.Second)
+			t.Fatal("fake TUN Xray did not confirm inherited descriptor")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := descriptor.Close(); err == nil {
+		_ = session.Stop(time.Second)
+		t.Fatal("manager descriptor copy remained open")
+	}
+	if err := session.Stop(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("TUN runtime config remained after stop: %v", err)
+	}
+}
+
+func TestTUNModeRejectsElevatedXrayExecutable(t *testing.T) {
+	executable := writeFakeXray(t, "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(executable, 0o700|os.ModeSetuid); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyUnprivilegedExecutable(executable); err == nil {
+		t.Fatal("setuid Xray executable was accepted")
+	}
+}
+
+func TestValidateTUNRejectsOldXrayBeforeSchemaConversion(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "converted")
+	executable := writeFakeXray(t, `#!/bin/sh
+if [ "$1" = "version" ]; then printf 'Xray 26.3.27 (synthetic)\n'; exit 0; fi
+printf 'converted' > "`+marker+`"
+exit 0
+`)
+	root := t.TempDir()
+	runtime := NewRuntime(filepath.Join(root, "runtime"), filepath.Join(root, "runtime", "xray.json"), nil, nil)
+	runtime.checkPort = func(int) error { return nil }
+	lease, err := runtime.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	err = lease.ValidateTUNCandidate(
+		runtimeEndpoint(), 18080, executable,
+		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"}, 0,
+	)
+	if err == nil || !strings.Contains(err.Error(), minimumTUNXrayVersion) {
+		t.Fatalf("old Xray compatibility error = %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("schema conversion ran for incompatible Xray: %v", err)
+	}
+}
+
+func TestParseXrayVersionComparison(t *testing.T) {
+	minimum, ok := parseXrayVersion("Xray 26.6.22 (Xray)")
+	if !ok {
+		t.Fatal("minimum version was not parsed")
+	}
+	older, ok := parseXrayVersion("banner\nXray 26.6.1 (Xray)\n")
+	if !ok || compareVersion(older, minimum) >= 0 {
+		t.Fatalf("older version=%v parsed=%v", older, ok)
+	}
+	newer, ok := parseXrayVersion("Xray 26.7.28 (Xray)")
+	if !ok || compareVersion(newer, minimum) <= 0 {
+		t.Fatalf("newer version=%v parsed=%v", newer, ok)
+	}
+}
+
+func TestPdeathsigKillsTUNChildWhenManagerProcessExits(t *testing.T) {
+	if os.Getenv("LUCH_PDEATH_CHILD") == "1" {
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+	if os.Getenv("LUCH_PDEATH_MANAGER") == "1" {
+		runPdeathManagerHelper(t)
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	wrapper := filepath.Join(root, "xray")
+	contents := fmt.Sprintf(
+		"#!/bin/sh\nLUCH_PDEATH_CHILD=1 exec %q -test.run=TestPdeathsigKillsTUNChildWhenManagerProcessExits -- \"$@\"\n",
+		executable,
+	)
+	if err := os.WriteFile(wrapper, []byte(contents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(executable, "-test.run=TestPdeathsigKillsTUNChildWhenManagerProcessExits")
+	command.Env = append(os.Environ(),
+		"LUCH_PDEATH_MANAGER=1",
+		"LUCH_PDEATH_ROOT="+root,
+		"LUCH_PDEATH_XRAY="+wrapper,
+	)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.Stderr = os.Stderr
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		_ = command.Process.Kill()
+		t.Fatalf("read synthetic Xray PID: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil || pid < 1 {
+		_ = command.Process.Kill()
+		t.Fatalf("synthetic Xray PID = %q: %v", line, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := command.Wait(); err != nil {
+		t.Fatalf("synthetic manager exit: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Xray process %d survived manager process exit", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTUNSessionStopEscalatesToSIGKILL(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ignoring-term")
+	executable := writeFakeXray(t, `#!/bin/sh
+trap '' TERM
+printf 'ready' > "`+marker+`"
+while :; do sleep 1; done
+`)
+	root := t.TempDir()
+	runtime := NewRuntime(filepath.Join(root, "runtime"), filepath.Join(root, "runtime", "xray.json"), nil, nil)
+	runtime.checkPort = func(int) error { return nil }
+	lease, err := runtime.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	descriptor, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := lease.StartTUN(
+		runtimeEndpoint(), 18080, executable,
+		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"}, descriptor,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = session.Stop(time.Second)
+			t.Fatal("synthetic Xray did not become ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	started := time.Now()
+	if err := session.Stop(20 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("SIGKILL escalation exceeded the bounded stop interval")
+	}
+	var processError *ProcessError
+	if err := session.Wait(); !errors.As(err, &processError) || processError.ExitCode() != 137 {
+		t.Fatalf("escalated process result = %v", err)
+	}
+}
+
+func runPdeathManagerHelper(t *testing.T) {
+	root := os.Getenv("LUCH_PDEATH_ROOT")
+	executable := os.Getenv("LUCH_PDEATH_XRAY")
+	configPath := filepath.Join(root, "runtime", "xray.json")
+	runtime := NewRuntime(filepath.Dir(configPath), configPath, nil, nil)
+	runtime.checkPort = func(int) error { return nil }
+	lease, err := runtime.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := lease.StartTUN(
+		runtimeEndpoint(), 18080, executable,
+		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"},
+		descriptor,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(os.Stdout, session.command.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Stdout.Sync()
+	os.Exit(0)
+}
+
 func TestProcessResultPreservesExitCode(t *testing.T) {
 	command := exec.Command("sh", "-c", "exit 23")
 	err := command.Run()
@@ -293,5 +583,14 @@ func TestWithoutProxyVariablesPreservesOtherEnvironment(t *testing.T) {
 	}
 	if !strings.Contains(joined, "PATH=/bin") || !strings.Contains(joined, "NO_PROXY=localhost") {
 		t.Fatalf("unrelated environment was removed: %q", joined)
+	}
+}
+
+func TestTUNDescriptorEnvironmentReplacesBothXrayKeys(t *testing.T) {
+	result := withTUNDescriptorEnvironment([]string{
+		"PATH=/bin", "XRAY_TUN_FD=9", "xray.tun.fd=8",
+	})
+	if strings.Join(result, "\n") != "PATH=/bin\nXRAY_TUN_FD=3" {
+		t.Fatalf("TUN descriptor environment = %q", result)
 	}
 }

@@ -16,6 +16,7 @@ type Paths struct {
 	RuntimeDir      string
 	XrayConfig      string
 	ControlSocket   string
+	TUNRecoveryFile string
 	LogFile         string
 }
 
@@ -62,6 +63,7 @@ func ResolvePaths(home string, getenv func(string) string) (Paths, error) {
 		RuntimeDir:      runtimeDir,
 		XrayConfig:      filepath.Join(runtimeDir, "xray.json"),
 		ControlSocket:   filepath.Join(runtimeDir, "control.sock"),
+		TUNRecoveryFile: filepath.Join(runtimeDir, "tun-recovery.json"),
 		LogFile:         filepath.Join(persistentState, "luch.log"),
 	}, nil
 }

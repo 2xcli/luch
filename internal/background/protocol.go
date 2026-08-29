@@ -1,6 +1,7 @@
 package background
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,14 +15,15 @@ import (
 )
 
 const (
-	controlProtocolVersion = 1
+	controlProtocolVersion = 3
 	maxControlMessage      = 4 << 10
-	controlTimeout         = 30 * time.Second
+	controlReadTimeout     = statusOperationBudget + controlTransportSlack
 )
 
 type controlRequest struct {
-	Version int    `json:"version"`
-	Command string `json:"command"`
+	Version            int    `json:"version"`
+	Command            string `json:"command"`
+	ExpectedEndpointID string `json:"expected_endpoint_id,omitempty"`
 }
 
 type controlResponse struct {
@@ -36,15 +38,25 @@ type client struct {
 }
 
 func (c client) call(command string) (controlResponse, error) {
-	connection, err := net.DialTimeout("unix", c.socketPath, controlTimeout)
+	return c.callRequest(controlRequest{Version: controlProtocolVersion, Command: command})
+}
+
+func (c client) applySelection(expectedEndpointID string) (controlResponse, error) {
+	return c.callRequest(controlRequest{
+		Version: controlProtocolVersion, Command: "apply", ExpectedEndpointID: expectedEndpointID,
+	})
+}
+
+func (c client) callRequest(request controlRequest) (controlResponse, error) {
+	budget := clientBudget(request.Command)
+	connection, err := net.DialTimeout("unix", c.socketPath, controlReadTimeout)
 	if err != nil {
 		return controlResponse{}, err
 	}
 	defer connection.Close()
-	if err := connection.SetDeadline(time.Now().Add(controlTimeout)); err != nil {
+	if err := connection.SetDeadline(time.Now().Add(budget)); err != nil {
 		return controlResponse{}, fmt.Errorf("set control deadline: %w", err)
 	}
-	request := controlRequest{Version: controlProtocolVersion, Command: command}
 	if err := json.NewEncoder(connection).Encode(request); err != nil {
 		return controlResponse{}, fmt.Errorf("write control request: %w", err)
 	}
@@ -59,11 +71,29 @@ func (c client) call(command string) (controlResponse, error) {
 	}
 	if !response.OK {
 		if response.Error == "" {
-			return controlResponse{}, errors.New("runtime control request failed")
+			return response, errors.New("runtime control request failed")
 		}
-		return controlResponse{}, errors.New(response.Error)
+		return response, errors.New(response.Error)
 	}
 	return response, nil
+}
+
+func validateControlRequest(request controlRequest) error {
+	switch request.Command {
+	case "status", "reload", "stop":
+		if request.ExpectedEndpointID != "" {
+			return errors.New("unexpected endpoint identity for runtime control command")
+		}
+		return nil
+	case "apply":
+		decoded, err := hex.DecodeString(request.ExpectedEndpointID)
+		if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != request.ExpectedEndpointID {
+			return errors.New("invalid expected endpoint identity")
+		}
+		return nil
+	default:
+		return errors.New("unknown runtime control command")
+	}
 }
 
 func isNotRunning(err error) bool {

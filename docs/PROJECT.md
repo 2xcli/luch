@@ -1,12 +1,15 @@
 # Luch Project Profile
 
-Last updated: 2026-08-23
+Last updated: 2026-08-29
 
 ## Status And Authority
 
 - This file is the active source of truth for owner-approved Luch product and architecture decisions.
 - The redesign and clean repository reset were approved on 2026-08-23. The source tree contains only Luch; standalone and subscription-backed VLESS workflows, application-layer orchestration, local runtime checks, Xray rendering, and foreground execution are implemented.
-- `docs/03-luch-redesign.md` is the active implementation plan.
+- `docs/03-luch-redesign.md` records the implemented core redesign,
+  `docs/04-background-runtime.md` records the implemented background manager,
+  and `docs/05-xray-tun-background-mode.md` is the active staged TUN
+  implementation plan.
 - The owner will create the new repository. Its URL is publication metadata and may remain open; the stable Go module identity is `luch` and is not tied to a hosting account.
 
 ## Product Purpose
@@ -29,7 +32,11 @@ The main experience is:
 - Direct VLESS links and subscription sources are both first-class inputs.
 - Manually added links live in the reserved `manual` source. Every subscription uses its user-defined source name.
 - `luch list` shows source summaries and endpoint counts; `luch list SOURCE` shows endpoints from only one source.
-- `luch use SOURCE NUMBER` selects from that source's current display, while durable selection uses stable endpoint identity rather than the displayed number.
+- `luch use SOURCE NUMBER` selects from that source's current display, while
+  durable selection uses stable endpoint identity rather than the displayed
+  number. It never starts a stopped Luch. When a normal or TUN manager is
+  running, it applies the expected stable selection through the existing
+  mode-preserving transactional reload path.
 - The initial CLI has no built-in pager. Per-source listing prevents the normal multi-subscription workflow from producing one global endpoint wall.
 - Luch has one proxy endpoint contract: Xray exposes SOCKS5 and HTTP on loopback `127.0.0.1:10808` by default.
 - The listen address is fixed in the initial release. Only the port may be overridden, preventing accidental LAN exposure.
@@ -38,9 +45,24 @@ The main experience is:
 - Direct links are read from stdin, with terminal echo disabled for interactive input. Credentials never belong in command arguments.
 - Subscription URLs are read through the same hidden-input boundary. The downloader requests a v2rayN-compatible link list, retains cookies only in memory across bounded redirects, and accepts plain-text or base64 snapshots under strict limits.
 - The initial protocol boundary accepts validated share links, starting with `vless://`; arbitrary complete Xray JSON profiles are not accepted.
-- A running Luch process will later expose a private owner-only Unix control socket for transactional endpoint switching without calling a service manager.
+- A running Luch manager exposes a private owner-only Unix control socket for
+  status, stop, and transactional reload without calling a service manager.
 - `luch run` is a foreground process. Luch does not daemonize and does not control systemd, runit, Turnstile, OpenRC, desktop autostart, or login sessions.
-- No TUN mode, firewall mutation, route mutation, system-proxy mutation, GUI control, or non-loopback listener is in the initial scope.
+- `luch start` is an implemented detached per-user background mode controlled
+  through a private owner-only Unix socket. `stop`, `reload`, `status`, and
+  `logs` communicate with that manager without controlling a service manager.
+- The separately approved TUN slice adds only explicit `luch start --tun`.
+  Normal `start` and foreground `run` retain the loopback-proxy behavior; TUN
+  never becomes implicit because Luch is run by a supervisor.
+- The first TUN slice is fail-open, keeps existing more-specific LAN,
+  link-local, and other-VPN routes direct, covers every usable public IP family
+  or fails startup, and leaves system DNS unchanged. It does not claim a
+  firewall kill switch or leak-free DNS.
+- TUN privilege is isolated in a separately installed short-lived
+  `luch-tun-helper`; the Luch manager and Xray remain unprivileged. Luch never
+  stores or pipes a sudo password and never runs a shell for TUN operations.
+- Firewall mutation, system-proxy mutation, GUI control, LAN gateway behavior,
+  and non-loopback listeners remain out of scope.
 - No shell `eval` contract is required. Static shell exports may be sourced normally.
 - Go module identity: `module luch`. Moving or renaming the repository must not force internal import rewrites for this binary-first project.
 
@@ -54,6 +76,11 @@ luch list
 luch list <source>
 luch use <source> <number>
 luch status
+luch start
+luch start --tun
+luch stop
+luch reload
+luch logs
 luch run
 luch check [<source> <number>]
 luch remove <name>
@@ -64,15 +91,34 @@ luch sub remove <name>
 
 `luch sub list` is intentionally absent because the source summary already shows subscription names and endpoint counts. Exact optional flags and machine-readable output remain implementation details. Commands must have useful errors, predictable exit codes, and no hidden changes to external services or desktop configuration.
 
+`luch use SOURCE NUMBER` stores the desired selection first. With no running
+manager, it reports that the selection will be used on the next start. With a
+running normal or TUN manager, it applies that exact stable selection while
+preserving the active mode. A failed apply returns nonzero and reports the
+stored selection separately from the active server kept or restored by
+rollback.
+
 `luch check` validates the selected endpoint and local Xray prerequisites. `luch check SOURCE NUMBER` validates that endpoint without changing the durable selection. It renders and tests only an owned transient configuration, checks loopback TCP/UDP port availability, never launches the proxy, and never downloads or refreshes a subscription.
 
 ## Technical Stack
 
 - Language: Go 1.26 for the current module; revisit only through an explicit compatibility decision.
 - Runtime engine: external Xray-core binary, executed as a child process.
-- Initial implementation uses the Go standard library plus `golang.org/x/term` for safe hidden terminal input. Additional dependencies require a concrete need and review.
-- Build target: a single Luch binary; Xray is installed separately and is not bundled.
-- No database server, container runtime, GUI toolkit, C compiler, or privileged helper is required by the current design.
+- Normal proxy mode remains compatible with the separately installed Xray
+  versions covered by its `run -test` checks. Linux TUN mode requires Xray
+  v26.6.22 or newer because that is the first official release with external
+  `XRAY_TUN_FD` support; Luch checks this before helper preparation.
+- Normal operation uses the Go standard library plus `golang.org/x/term` for
+  safe hidden terminal input. Xray is installed separately and is not bundled.
+- The approved TUN distribution adds a second first-party executable,
+  `luch-tun-helper`. Its fixed target path is
+  `/usr/libexec/luch/luch-tun-helper`; it is installed separately as
+  `root:luch`, mode `0750`, with exactly `cap_net_admin=ep`.
+- The helper uses `golang.org/x/sys/unix` and the reviewed pinned
+  `github.com/vishvananda/netlink` v1.3.1 adapter. Additional dependencies
+  still require a concrete need and review.
+- No database server, container runtime, GUI toolkit, or C compiler is required
+  at runtime.
 
 ## Target Architecture
 
@@ -93,7 +139,8 @@ CLI
      ├─ XDG-backed stores
      ├─ subscription fetcher/parser
      ├─ Xray config renderer
-     └─ Xray child-process runner
+     ├─ background manager and Xray child-process runner
+     └─ unprivileged TUN client -> short-lived capability helper
 ```
 
 Rules:
@@ -142,6 +189,30 @@ If the configuration file does not exist, Luch uses port `10808` and discovers `
 
 It must not fork into the background, write a global PID file, stop unrelated processes, call a service manager, or silently fall back to a different endpoint. Automatic fallback is a possible later feature and needs an explicit policy.
 
+`luch start` runs the same lifecycle through the implemented detached per-user
+manager. The manager owns the runtime lock and private control socket and does
+not imply boot startup or service-manager integration.
+
+When a manager is running, `luch use` sends the expected stable endpoint ID and
+reuses the manager's transactional reload and rollback path without changing
+normal or TUN mode. A concurrent selection change is rejected before the wrong
+target can be applied. With no manager, `use` only stores the selection;
+configuration and subscription changes still require explicit reload or
+restart when their runtime effect is wanted.
+
+`luch start --tun` must validate Xray and the helper before route activation,
+create one non-persistent `luch0`, pass its descriptor to unprivileged Xray,
+activate only the exact owned routes after readiness, and return success only
+after independent link and route verification. `stop` returns success only
+after Xray exits and the owned TUN state is confirmed absent. Manager death
+must cause Xray death through a verified Linux parent-death safeguard so the
+last TUN descriptor closes without relying on dead-manager cleanup code.
+TUN reload validates the candidate before stopping the current transaction,
+restores the previous target after a candidate failure, and terminates the
+manager after best-effort verified cleanup if both candidate and restoration
+fail. Status reports network-interface or usable-family changes as degraded
+and requires manual reload rather than mutating routes automatically.
+
 `luch check` shares the runtime lock and preflight path with `luch run`, but stops after `xray run -test`. It removes its private generated configuration before returning and treats an active runtime or occupied port as an error rather than disturbing it.
 
 ## Network Contract
@@ -150,6 +221,14 @@ It must not fork into the background, write a global PID file, stop unrelated pr
 - SOCKS5 clients connect directly to that port.
 - HTTP-aware clients may use the HTTP proxy exposed by the generated Xray inbound on the same port.
 - DNS-capable SOCKS clients should use remote resolution, for example the `socks5h` URL scheme where supported.
+- Explicit TUN mode keeps loopback and existing more-specific LAN, link-local,
+  and other-VPN routes direct. It uses owned split-default routes for each
+  usable public address family and binds Xray outbound sockets to the physical
+  interface selected before TUN activation.
+- System resolver configuration is unchanged in the first TUN slice. Public
+  resolver traffic follows normal route selection, while a loopback or LAN DNS
+  service can remain local/direct; status must not describe this as leak-free
+  DNS.
 
 ## Security Boundaries
 
@@ -158,7 +237,15 @@ It must not fork into the background, write a global PID file, stop unrelated pr
 - Persisted secret-bearing files use owner-only permissions.
 - Never execute content received from subscriptions.
 - Child-process arguments and files must be constructed without shell evaluation.
-- Any LAN listener, TUN mode, privileged networking, automatic service installation, or remote control requires a separate security design and owner approval.
+- TUN networking follows the approved narrow-helper design: no capability on
+  `luch` or Xray, no setuid binary, no persistent privileged daemon, no
+  user-selected privileged command/path/route, and ownership-checked cleanup.
+- The helper accepts one bounded inherited-socket request, verifies exact
+  capability and peer state, reapplies a parent-death signal after capability
+  exec, enables no-new-privileges, and exits after the operation.
+- Any LAN listener, firewall kill switch, resolver mutation, automatic service
+  installation, or remote control still requires a separate security design
+  and owner approval.
 
 ## Build And Distribution
 
@@ -168,7 +255,19 @@ For the current tree:
 go build -trimpath -o ./luch ./cmd/luch
 ```
 
-Go is the only build tool currently required. Xray is a separate runtime dependency whose discovery and version-check policy must be implemented explicitly.
+The TUN helper is a separate approved artifact:
+
+```sh
+go build -trimpath -o ./luch-tun-helper ./cmd/luch-tun-helper
+```
+
+Building it does not install it or grant capabilities. Installation, group
+membership, capability assignment, upgrade, uninstall, and an owner-host
+network smoke are separate privileged deployment steps.
+
+Go is the only build tool currently required. Xray is a separate runtime
+dependency. Its discovery is implemented; TUN mode enforces v26.6.22 or newer
+before invoking the capability helper.
 
 The project uses the MIT License. External programs retain their own licenses and must not be described as part of the MIT-licensed binary unless they are actually bundled and license-reviewed.
 
@@ -195,9 +294,24 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - The command implements manual VLESS management, named subscription add/update/remove, source-first list/use/status, non-mutating endpoint/runtime checks, and foreground `luch run` with the approved `10808` default.
 - XDG configuration, path resolution, durable catalog storage, private generated Xray configuration, single-run locking, port preflight, Xray validation, signal forwarding, and child exit propagation are implemented.
 - CLI presentation is separated from application workflows through explicit storage, parser, subscription-loader, and runtime ports.
-- A selection change made while `luch run` is active applies after restart. Transactional switching through the private control socket, automatic fallback, and additional protocols remain pending.
+- Detached `start`, private control status, manual reload with rollback, stop,
+  and bounded lifecycle logs are implemented as recorded in
+  `docs/04-background-runtime.md`. `use` stores a stable desired selection and
+  applies it through an expected-ID guarded, mode-preserving transactional
+  reload when a manager is running, but never starts a stopped manager. Other
+  configuration and subscription changes still require explicit reload or
+  restart for their runtime effect.
+- TUN implementation through helper, external-FD Xray lifecycle, verified
+  stop/crash cleanup, reload/rollback, status, and isolated network-namespace
+  tests is complete. Distribution connectivity matrices, helper installation,
+  and owner-host smoke remain gated; no helper is installed and the owner's
+  host routes have not been changed.
 - Subscription downloads accept HTTPS only, follow at most five validated redirects with an ephemeral cookie jar, use a 20-second total timeout, and enforce 4 MiB, 5,000-entry, and 2,000-supported-endpoint limits. Refresh is atomic and preserves a stable selection when possible.
 - Generated configurations for RAW/TCP, WebSocket, gRPC, HTTPUpgrade, XHTTP, and mKCP were accepted by the locally installed Xray 26.3.27 integration test.
+- The installed Xray 26.3.27 remains valid for normal proxy-mode checks but is
+  intentionally rejected for TUN before helper preparation. Official Xray
+  v26.6.22 and current-source v26.7.28 passed external-FD lifecycle tests in a
+  disposable IPv4/IPv6 network namespace.
 - Unknown share-link fields and arbitrary JSON-bearing `extra`/`fm` fields are rejected rather than silently discarded or passed into Xray.
 - Legacy source and Git history were intentionally removed for the new repository. Existing user files outside this source tree are not read, migrated, or deleted.
 
@@ -205,6 +319,10 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 
 - Unit tests for parsing, normalization, identity, selection, and Xray rendering.
 - Integration tests with a fake Xray executable for arguments, signal forwarding, exit status, occupied ports, and cleanup.
+- TUN tests cover strict helper protocol and capabilities, descriptor transfer,
+  real namespace link/routes, SOCKS5 readiness, stop escalation, Xray and
+  manager `SIGKILL`, reload/rollback, and external-FD Xray lifecycle without
+  changing the host network.
 - Race-enabled tests for concurrent state access.
 - Tests must use temporary XDG directories and must never inspect or change real user services or configuration.
 - Documentation commands must be checked against the implemented CLI before a release is tagged.
@@ -213,8 +331,16 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 
 - Repository URL for publication; it does not determine the Go module identity.
 - Whether Luch only discovers a system Xray binary or may optionally install/update one later.
-- Minimum supported Xray version; every launch validates generated configuration with `xray run -test`, and compatibility is currently tested with Xray 26.3.27.
+- End-to-end TUN distribution coverage for TCP, UDP, DNS-path, IPv4, IPv6,
+  MTU, and loop-avoidance traffic through a controlled VLESS test server. The
+  external-FD lifecycle baseline is already fixed at Xray v26.6.22 or newer.
 - Whether active network health probes and automatic fallback belong in the first stable release; if so, the ordering and retry policy. The implemented `luch check` validates local runtime prerequisites, not remote reachability.
+- Exact packaging commands for creating the `luch` group and atomically
+  installing/upgrading/removing the capability helper; host installation needs
+  a separate confirmation.
+- Whether TUN support expands beyond the initial Linux 5.10+ x86_64 baseline
+  after portable code and cross-build checks pass. Normal proxy-mode platform
+  support is unchanged.
 
 ## Checklist
 
@@ -222,9 +348,19 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Name `luch` approved.
 - [x] Single default proxy endpoint `127.0.0.1:10808` approved.
 - [x] Source-first `list` and `use SOURCE NUMBER` CLI contract approved.
+- [x] Stopped `use` remains selection-only; running `use` applies the exact
+  stable selection through mode-preserving transactional reload and rollback.
 - [x] Optional JSON configuration with `port` and `xray_path` approved.
 - [x] Loopback-only address and share-link-only initial protocol boundary approved.
 - [x] Supervisor-neutral foreground model approved.
+- [x] Detached per-user background manager and private control model approved and implemented.
+- [x] Explicit `luch start --tun` target architecture approved.
+- [x] Separate short-lived `luch-tun-helper` artifact and exact privilege boundary approved.
+- [x] First TUN routing, IP-family, LAN, DNS, fail-open, dependency, and platform policies approved.
+- [ ] TUN implementation stages and isolated verification complete.
+- [x] TUN core implementation, capability boundary, crash lifecycle,
+  reload/rollback, truthful status, and disposable namespace gates complete.
+- [ ] Capability helper installation and owner-host smoke separately approved and complete.
 - [x] MIT license approved.
 - [x] Stable `module luch` identity approved independently from repository hosting.
 - [x] Human configuration format approved.

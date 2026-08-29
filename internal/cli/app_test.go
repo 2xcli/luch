@@ -59,6 +59,11 @@ type fakeControl struct {
 	logs          string
 	foregroundRun bool
 	stopped       bool
+	startMode     application.RuntimeMode
+	applyExpected string
+	applyResult   *application.ActiveRuntime
+	applyErr      error
+	stoppedTUN    application.StoppedTUNStatus
 }
 
 func (c *fakeControl) RunForeground() error {
@@ -66,7 +71,8 @@ func (c *fakeControl) RunForeground() error {
 	return nil
 }
 
-func (c *fakeControl) Start() (application.ActiveRuntime, error) {
+func (c *fakeControl) Start(mode application.RuntimeMode) (application.ActiveRuntime, error) {
+	c.startMode = mode
 	return c.startResult, nil
 }
 
@@ -79,8 +85,20 @@ func (c *fakeControl) Reload() (application.ActiveRuntime, error) {
 	return c.reloadResult, nil
 }
 
+func (c *fakeControl) ApplySelection(expectedEndpointID string) (*application.ActiveRuntime, error) {
+	c.applyExpected = expectedEndpointID
+	if c.applyResult != nil || c.applyErr != nil {
+		return c.applyResult, c.applyErr
+	}
+	return c.active, nil
+}
+
 func (c *fakeControl) Active() (*application.ActiveRuntime, error) {
 	return c.active, nil
+}
+
+func (c *fakeControl) StoppedTUNStatus() (application.StoppedTUNStatus, error) {
+	return c.stoppedTUN, nil
 }
 
 func (c *fakeControl) Logs() (string, error) {
@@ -497,6 +515,178 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 	}
 	if !control.stopped || !control.foregroundRun {
 		t.Fatalf("control calls: stopped=%v foreground=%v", control.stopped, control.foregroundRun)
+	}
+	if control.startMode != application.RuntimeModeNormal {
+		t.Fatalf("start mode = %q", control.startMode)
+	}
+}
+
+func TestLogsArePrintedExactlyOnce(t *testing.T) {
+	control := &fakeControl{logs: "event=\"manager_started\"\n"}
+	out := &bytes.Buffer{}
+	app := NewControlled(nil, control, strings.NewReader(""), out, io.Discard, "test", nil)
+	if err := app.Run([]string{"logs"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != control.logs {
+		t.Fatalf("logs output = %q", out.String())
+	}
+}
+
+func TestUseStoresOnlyWhenStoppedAndAppliesExpectedSelectionWhenRunning(t *testing.T) {
+	root := t.TempDir()
+	store := storage.NewStore(storage.Paths{
+		DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json"),
+	})
+	service := application.NewService(
+		store, application.EndpointParserFunc(vless.Parse), nil, nil,
+		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
+	)
+	if _, err := service.AddManual("one", cliTestLink); err != nil {
+		t.Fatal(err)
+	}
+	secondLink := strings.Replace(cliTestLink, "example.com", "two.example", 1)
+	if _, err := service.AddManual("two", secondLink); err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.Use("manual", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := &bytes.Buffer{}
+	stopped := &fakeControl{}
+	app := NewControlled(service, stopped, strings.NewReader(""), out, io.Discard, "test", nil)
+	if err := app.Run([]string{"use", "manual", "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if stopped.applyExpected != "" || !strings.Contains(out.String(), "It will be used on next start") {
+		t.Fatalf("stopped use output=%q expected=%q", out.String(), stopped.applyExpected)
+	}
+
+	second, err := service.Use("manual", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Use("manual", 1); err != nil {
+		t.Fatal(err)
+	}
+	running := &fakeControl{active: &application.ActiveRuntime{
+		Source: "manual", Server: "one", EndpointID: first.EndpointID, Mode: application.RuntimeModeNormal,
+	}}
+	running.applyResult = &application.ActiveRuntime{
+		Source: "manual", Server: "two", EndpointID: second.EndpointID, Mode: application.RuntimeModeNormal,
+	}
+	out.Reset()
+	app = NewControlled(service, running, strings.NewReader(""), out, io.Discard, "test", nil)
+	if err := app.Run([]string{"use", "manual", "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if running.applyExpected != second.EndpointID || !strings.Contains(out.String(), "Selected and applied [manual] two") {
+		t.Fatalf("running use output=%q expected=%q", out.String(), running.applyExpected)
+	}
+}
+
+func TestUseApplyFailureKeepsDesiredSelectionAndReportsActiveServer(t *testing.T) {
+	root := t.TempDir()
+	store := storage.NewStore(storage.Paths{
+		DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json"),
+	})
+	service := application.NewService(
+		store, application.EndpointParserFunc(vless.Parse), nil, nil,
+		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
+	)
+	if _, err := service.AddManual("one", cliTestLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AddManual("two", strings.Replace(cliTestLink, "example.com", "two.example", 1)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.Use("manual", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldActive := &application.ActiveRuntime{Source: "manual", Server: "one", EndpointID: first.EndpointID}
+	control := &fakeControl{active: oldActive, applyResult: oldActive, applyErr: errors.New("candidate failed; previous runtime restored")}
+	out := &bytes.Buffer{}
+	app := NewControlled(service, control, strings.NewReader(""), out, io.Discard, "test", nil)
+	err = app.Run([]string{"use", "manual", "2"})
+	if err == nil || !strings.Contains(out.String(), "could not be applied to the running runtime") ||
+		!strings.Contains(out.String(), "Active server remains [manual] one") {
+		t.Fatalf("failed use output=%q error=%v", out.String(), err)
+	}
+	status, err := service.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Selected == nil || status.Selected.Name != "two" {
+		t.Fatalf("desired selection after failed apply = %+v", status.Selected)
+	}
+}
+
+func TestStartTUNPassesExplicitModeAndPrintsSafeState(t *testing.T) {
+	control := &fakeControl{startResult: application.ActiveRuntime{
+		Source: "manual", Server: "home", Port: 10808,
+		Mode: application.RuntimeModeTUN, Health: application.RuntimeHealthReady,
+		TUNInterface: "luch0", IPv4Routing: application.RoutingReady,
+		IPv6Routing: application.RoutingUnavailable,
+		DNSPolicy:   application.DNSPolicyUnchangedSystem,
+	}}
+	out := &bytes.Buffer{}
+	app := NewControlled(nil, control, strings.NewReader(""), out, io.Discard, "test", nil)
+	if err := app.Run([]string{"start", "--tun"}); err != nil {
+		t.Fatal(err)
+	}
+	if control.startMode != application.RuntimeModeTUN {
+		t.Fatalf("start mode = %q", control.startMode)
+	}
+	for _, expected := range []string{
+		"Mode: TUN", "Active server: [manual] home", "TUN interface: luch0",
+		"IPv4 TUN routes (main table): ready", "IPv6 TUN routes (main table): unavailable",
+		"System DNS: unchanged by Luch",
+	} {
+		if !strings.Contains(out.String(), expected) {
+			t.Fatalf("TUN start output missing %q: %q", expected, out.String())
+		}
+	}
+	if err := app.Run([]string{"start", "--unknown"}); err == nil || ExitCode(err) != 2 {
+		t.Fatalf("invalid start flag error = %v", err)
+	}
+}
+
+func TestTUNOutputRejectsUnknownTypedDNSState(t *testing.T) {
+	control := &fakeControl{startResult: application.ActiveRuntime{
+		Source: "manual", Server: "home", Port: 10808, Mode: application.RuntimeModeTUN,
+		TUNInterface: "luch0", IPv4Routing: application.RoutingReady,
+	}}
+	app := NewControlled(nil, control, strings.NewReader(""), io.Discard, io.Discard, "test", nil)
+	if err := app.Run([]string{"start", "--tun"}); err == nil || !strings.Contains(err.Error(), "unknown runtime DNS policy") {
+		t.Fatalf("unknown DNS policy error = %v", err)
+	}
+}
+
+func TestStoppedStatusReportsSuspiciousTUNStateWithoutCleanup(t *testing.T) {
+	root := t.TempDir()
+	service := application.NewService(
+		storage.NewStore(storage.Paths{DataDir: filepath.Join(root, "data"), StateFile: filepath.Join(root, "data", "state.json")}),
+		application.EndpointParserFunc(vless.Parse), nil, nil,
+		storage.NewConfigStore(filepath.Join(root, "config", "config.json")),
+	)
+	control := &fakeControl{stoppedTUN: application.StoppedTUNStatus{
+		Kind: application.TUNResidueSuspicious, InterfacePresent: true, IPv4Routes: 1,
+	}}
+	out := &bytes.Buffer{}
+	app := NewControlled(service, control, strings.NewReader(""), out, io.Discard, "test", nil)
+	if err := app.Run([]string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"Luch: stopped", "suspicious unknown state", "no cleanup attempted",
+		"TUN interface: luch0 present", "IPv4 TUN routes (main table): 1 present",
+	} {
+		if !strings.Contains(out.String(), expected) {
+			t.Fatalf("stopped status missing %q: %q", expected, out.String())
+		}
 	}
 }
 

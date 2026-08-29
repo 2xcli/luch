@@ -1,6 +1,7 @@
 package background
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"luch/internal/application"
 	"luch/internal/storage"
+	"luch/internal/tun"
 	"luch/internal/xray"
 )
 
@@ -29,6 +31,9 @@ type manager struct {
 	log        *logFile
 	output     io.Writer
 	foreground bool
+	mode       application.RuntimeMode
+	tunBackend tunTransactionBackend
+	recovery   tunRecoveryRecorder
 }
 
 type acceptResult struct {
@@ -37,20 +42,28 @@ type acceptResult struct {
 }
 
 func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
-
 	notified := false
+	notifyOnce := func(response controlResponse) {
+		if notify == nil || notified {
+			return
+		}
+		notified = true
+		notify(response)
+	}
 	defer func() {
 		if notify != nil && !notified {
 			message := "background runtime stopped before readiness"
 			if returnErr != nil {
 				message = returnErr.Error()
 			}
-			notify(controlResponse{Version: controlProtocolVersion, Error: message})
+			notifyOnce(controlResponse{Version: controlProtocolVersion, Error: message})
 		}
 	}()
+
+	mode := m.runtimeMode()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
 
 	lease, err := m.runtime.Acquire()
 	if err != nil {
@@ -81,24 +94,28 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 			return fmt.Errorf("write foreground startup message: %w", err)
 		}
 	}
-	session, err := m.startTarget(lease, target, signals, false)
+	if mode == application.RuntimeModeTUN {
+		return m.serveTUN(lease, target, signals, listener, notifyOnce)
+	}
+	startCtx, cancelStart := operationContext("start", mode)
+	session, err := m.startTarget(startCtx, lease, target, signals, false)
+	cancelStart()
 	if err != nil {
 		_ = m.log.event("manager_start_failed", "error", err.Error())
 		return err
 	}
 	defer func() {
 		if session != nil {
-			_ = session.Stop(proxyStopTimeout)
+			ctx, cancel := operationContext("stop", mode)
+			_ = session.StopContext(ctx, proxyStopTimeout)
+			cancel()
 		}
 	}()
-	active := activeRuntime(target)
+	active := activeRuntime(target, mode)
 	if err := m.log.event("manager_started", "source", active.Source, "server", active.Server, "port", fmt.Sprint(active.Port)); err != nil {
 		return err
 	}
-	if notify != nil {
-		notify(controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
-		notified = true
-	}
+	notifyOnce(controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
 
 	accepts := make(chan acceptResult, 1)
 	go acceptConnections(listener, accepts)
@@ -118,14 +135,26 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 				_ = result.connection.Close()
 				continue
 			}
+			if err := result.connection.SetDeadline(time.Now().Add(requestBudget(request.Command, mode) + controlTransportSlack)); err != nil {
+				_ = result.connection.Close()
+				continue
+			}
 			switch request.Command {
 			case "status":
 				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
-			case "reload":
-				newSession, newTarget, newActive, reloadErr, fatal := m.reload(lease, session, target, active)
+			case "reload", "apply":
+				ctx, cancel := operationContext(request.Command, mode)
+				newSession, newTarget, newActive, reloadErr, fatal := m.reload(
+					ctx, lease, session, target, active, request.ExpectedEndpointID,
+				)
+				cancel()
 				session, target, active = newSession, newTarget, newActive
 				if reloadErr != nil {
-					_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, Error: reloadErr.Error(), Active: &active})
+					response := controlResponse{Version: controlProtocolVersion, Error: reloadErr.Error(), Active: &active}
+					if fatal {
+						response.Active = nil
+					}
+					_ = writeControlResponse(result.connection, response)
 				} else {
 					_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
 				}
@@ -135,7 +164,9 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 				}
 				continue
 			case "stop":
-				stopErr := session.Stop(proxyStopTimeout)
+				ctx, cancel := operationContext("stop", mode)
+				stopErr := session.StopContext(ctx, proxyStopTimeout)
+				cancel()
 				session = nil
 				if stopErr != nil {
 					_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, Error: stopErr.Error()})
@@ -174,7 +205,313 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 	}
 }
 
+func (m *manager) serveTUN(
+	lease *xray.Lease,
+	target application.RuntimeTarget,
+	signals <-chan os.Signal,
+	listener net.Listener,
+	notify func(controlResponse),
+) (returnErr error) {
+	if m.tunBackend == nil {
+		return errors.New("TUN backend is unavailable")
+	}
+	startCtx, cancelStart := operationContext("start", application.RuntimeModeTUN)
+	transaction, session, err := m.startTUNTarget(startCtx, lease, target, signals)
+	cancelStart()
+	if err != nil {
+		_ = m.log.event("tun_start_failed", "error", err.Error())
+		return err
+	}
+	stopped := false
+	defer func() {
+		if stopped {
+			return
+		}
+		ctx, cancel := operationContext("stop", application.RuntimeModeTUN)
+		cleanupErr := transaction.Stop(ctx, proxyStopTimeout)
+		cancel()
+		returnErr = errors.Join(returnErr, cleanupErr)
+	}()
+	active := activeTUNRuntime(target, transaction.plan)
+	if err := m.log.event(
+		"manager_started", "mode", "tun", "source", active.Source,
+		"server", active.Server, "port", fmt.Sprint(active.Port),
+	); err != nil {
+		return err
+	}
+	notify(controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
+
+	accepts := make(chan acceptResult, 1)
+	go acceptConnections(listener, accepts)
+	for {
+		select {
+		case result := <-accepts:
+			if result.err != nil {
+				return fmt.Errorf("accept runtime control connection: %w", result.err)
+			}
+			request, requestErr := readControlRequest(result.connection)
+			if requestErr != nil {
+				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, Error: requestErr.Error()})
+				_ = result.connection.Close()
+				continue
+			}
+			if err := result.connection.SetDeadline(time.Now().Add(requestBudget(request.Command, application.RuntimeModeTUN) + controlTransportSlack)); err != nil {
+				_ = result.connection.Close()
+				continue
+			}
+			switch request.Command {
+			case "status":
+				ctx, cancel := operationContext("status", application.RuntimeModeTUN)
+				status := m.refreshTUNStatus(ctx, transaction, active)
+				cancel()
+				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true, Active: &status})
+			case "reload", "apply":
+				ctx, cancel := operationContext(request.Command, application.RuntimeModeTUN)
+				newTransaction, newSession, newTarget, newActive, reloadErr, fatal := m.reloadTUN(
+					ctx, lease, transaction, session, target, active, request.ExpectedEndpointID,
+				)
+				cancel()
+				transaction, session, target, active = newTransaction, newSession, newTarget, newActive
+				if reloadErr != nil {
+					response := controlResponse{Version: controlProtocolVersion, Error: reloadErr.Error(), Active: &active}
+					if fatal {
+						response.Active = nil
+					}
+					_ = writeControlResponse(result.connection, response)
+				} else {
+					_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
+				}
+				_ = result.connection.Close()
+				if fatal {
+					return reloadErr
+				}
+				continue
+			case "stop":
+				ctx, cancel := operationContext("stop", application.RuntimeModeTUN)
+				stopErr := transaction.Stop(ctx, proxyStopTimeout)
+				cancel()
+				stopped = true
+				if stopErr != nil {
+					_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, Error: stopErr.Error()})
+					_ = result.connection.Close()
+					return stopErr
+				}
+				_ = m.log.event("manager_stopped", "reason", "control", "mode", "tun")
+				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true})
+				_ = result.connection.Close()
+				return nil
+			default:
+				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, Error: "unknown runtime control command"})
+			}
+			_ = result.connection.Close()
+		case received := <-signals:
+			systemSignal, ok := received.(syscall.Signal)
+			if !ok {
+				continue
+			}
+			_ = m.log.event("manager_stopping", "reason", systemSignal.String(), "mode", "tun")
+			ctx, cancel := operationContext("stop", application.RuntimeModeTUN)
+			stopErr := transaction.Stop(ctx, proxyStopTimeout)
+			cancel()
+			stopped = true
+			return stopErr
+		case <-session.Done():
+			processErr := session.Wait()
+			ctx, cancel := operationContext("stop", application.RuntimeModeTUN)
+			cleanupErr := transaction.Stop(ctx, proxyStopTimeout)
+			cancel()
+			stopped = true
+			if processErr != nil {
+				_ = m.log.event("xray_exited", "error", processErr.Error(), "mode", "tun")
+			} else {
+				_ = m.log.event("xray_exited", "status", "0", "mode", "tun")
+			}
+			return errors.Join(processErr, cleanupErr)
+		}
+	}
+}
+
+func (m *manager) startTUNTarget(
+	ctx context.Context,
+	lease *xray.Lease,
+	target application.RuntimeTarget,
+	signals <-chan os.Signal,
+) (*tunTransaction, *xray.Session, error) {
+	var session *xray.Session
+	transaction, err := startTUNTransaction(
+		ctx,
+		m.tunBackend,
+		m.recovery,
+		func(plan tun.Plan) error {
+			return m.validateTUNPlan(ctx, lease, target, plan, 0)
+		},
+		func(prepared *tun.Prepared, plan tun.Plan) (tunManagedCore, error) {
+			descriptor := prepared.Descriptor
+			prepared.Descriptor = nil
+			var startErr error
+			session, startErr = lease.StartTUNContext(
+				ctx,
+				target.Endpoint,
+				target.Settings.Port,
+				target.Settings.XrayPath,
+				xray.TUNRenderOptions{
+					InterfaceName: tun.InterfaceName, MTU: tun.InterfaceMTU,
+					PhysicalInterface: plan.PhysicalInterface,
+				},
+				descriptor,
+			)
+			return session, startErr
+		},
+		func(tunManagedCore) error {
+			return waitProxyReady(ctx, session, target.Settings.Port, signals)
+		},
+	)
+	return transaction, session, err
+}
+
+func (m *manager) validateTUNPlan(
+	ctx context.Context,
+	lease *xray.Lease,
+	target application.RuntimeTarget,
+	plan tun.Plan,
+	activePort int,
+) error {
+	return lease.ValidateTUNCandidateContext(
+		ctx,
+		target.Endpoint,
+		target.Settings.Port,
+		target.Settings.XrayPath,
+		xray.TUNRenderOptions{
+			InterfaceName: tun.InterfaceName, MTU: tun.InterfaceMTU,
+			PhysicalInterface: plan.PhysicalInterface,
+		},
+		activePort,
+	)
+}
+
+func (m *manager) reloadTUN(
+	ctx context.Context,
+	lease *xray.Lease,
+	currentTransaction *tunTransaction,
+	currentSession *xray.Session,
+	currentTarget application.RuntimeTarget,
+	currentActive application.ActiveRuntime,
+	expectedEndpointID string,
+) (*tunTransaction, *xray.Session, application.RuntimeTarget, application.ActiveRuntime, error, bool) {
+	candidate, err := m.runtimeTarget(expectedEndpointID)
+	if err != nil {
+		_ = m.log.event("reload_rejected", "mode", "tun", "error", err.Error())
+		return currentTransaction, currentSession, currentTarget, currentActive, err, false
+	}
+	if targetsEqual(candidate, currentTarget) {
+		_ = m.log.event("reload_unchanged", "mode", "tun")
+		return currentTransaction, currentSession, currentTarget, currentActive, nil, false
+	}
+	candidatePlan, err := m.tunBackend.Preflight(ctx)
+	if err == nil {
+		err = candidatePlan.Families.Validate()
+	}
+	if err == nil {
+		err = m.validateTUNPlan(ctx, lease, candidate, candidatePlan, currentTarget.Settings.Port)
+	}
+	if err != nil {
+		_ = m.log.event("reload_rejected", "mode", "tun", "error", err.Error())
+		return currentTransaction, currentSession, currentTarget, currentActive, err, false
+	}
+	if err := currentTransaction.Stop(ctx, proxyStopTimeout); err != nil {
+		_ = m.log.event("reload_stop_failed", "mode", "tun", "error", err.Error())
+		failed := currentActive
+		failed.Health = application.RuntimeHealthCleanupRequired
+		return currentTransaction, currentSession, currentTarget, failed, err, true
+	}
+	newTransaction, newSession, startErr := m.startTUNTarget(ctx, lease, candidate, nil)
+	if startErr == nil {
+		newActive := activeTUNRuntime(candidate, newTransaction.plan)
+		_ = m.log.event(
+			"reload_applied", "mode", "tun", "source", newActive.Source,
+			"server", newActive.Server, "port", fmt.Sprint(newActive.Port),
+		)
+		return newTransaction, newSession, candidate, newActive, nil, false
+	}
+	rollbackTransaction, rollbackSession, rollbackErr := m.startTUNTarget(ctx, lease, currentTarget, nil)
+	if rollbackErr == nil {
+		rollbackActive := activeTUNRuntime(currentTarget, rollbackTransaction.plan)
+		_ = m.log.event("reload_rolled_back", "mode", "tun", "error", startErr.Error())
+		return rollbackTransaction, rollbackSession, currentTarget, rollbackActive,
+			fmt.Errorf("reload failed; previous TUN runtime restored: %w", startErr), false
+	}
+	combined := fmt.Errorf(
+		"TUN reload failed and previous runtime could not be restored: %v; rollback: %w",
+		startErr, rollbackErr,
+	)
+	_ = m.log.event("reload_rollback_failed", "mode", "tun", "error", combined.Error())
+	failed := currentActive
+	failed.Health = application.RuntimeHealthCleanupRequired
+	return currentTransaction, currentSession, currentTarget, failed, combined, true
+}
+
+func (m *manager) refreshTUNStatus(
+	ctx context.Context,
+	transaction *tunTransaction,
+	active application.ActiveRuntime,
+) application.ActiveRuntime {
+	result := activeTUNRuntimeFromPlan(active, transaction.plan)
+	state, err := transaction.backend.Inspect(ctx, transaction.prepared, transaction.plan)
+	if err != nil || verifyReadyTUNState(transaction.plan, state) != nil {
+		result.Health = application.RuntimeHealthCleanupRequired
+		markTUNRoutingFailed(&result, transaction.plan.Families)
+		return result
+	}
+	currentPlan, err := m.tunBackend.Preflight(ctx)
+	if err != nil {
+		result.Health = application.RuntimeHealthDegraded
+		markTUNRoutingFailed(&result, transaction.plan.Families)
+		return result
+	}
+	if currentPlan.PhysicalIndex != transaction.plan.PhysicalIndex ||
+		currentPlan.PhysicalInterface != transaction.plan.PhysicalInterface {
+		result.Health = application.RuntimeHealthDegraded
+		markTUNRoutingFailed(&result, transaction.plan.Families)
+		return result
+	}
+	if currentPlan.Families != transaction.plan.Families {
+		result.Health = application.RuntimeHealthDegraded
+		if currentPlan.Families.IPv4 != transaction.plan.Families.IPv4 {
+			result.IPv4Routing = application.RoutingFailed
+		}
+		if currentPlan.Families.IPv6 != transaction.plan.Families.IPv6 {
+			result.IPv6Routing = application.RoutingFailed
+		}
+	}
+	return result
+}
+
+func activeTUNRuntimeFromPlan(active application.ActiveRuntime, plan tun.Plan) application.ActiveRuntime {
+	active.Health = application.RuntimeHealthReady
+	active.TUNInterface = tun.InterfaceName
+	active.DNSPolicy = application.DNSPolicyUnchangedSystem
+	active.IPv4Routing = application.RoutingUnavailable
+	if plan.Families.IPv4 {
+		active.IPv4Routing = application.RoutingReady
+	}
+	active.IPv6Routing = application.RoutingUnavailable
+	if plan.Families.IPv6 {
+		active.IPv6Routing = application.RoutingReady
+	}
+	return active
+}
+
+func markTUNRoutingFailed(active *application.ActiveRuntime, families tun.AddressFamilies) {
+	if families.IPv4 {
+		active.IPv4Routing = application.RoutingFailed
+	}
+	if families.IPv6 {
+		active.IPv6Routing = application.RoutingFailed
+	}
+}
+
 func (m *manager) startTarget(
+	ctx context.Context,
 	lease *xray.Lease,
 	target application.RuntimeTarget,
 	signals <-chan os.Signal,
@@ -185,27 +522,29 @@ func (m *manager) startTarget(
 		err     error
 	)
 	if validated {
-		session, err = lease.StartValidated(target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
+		session, err = lease.StartValidatedContext(ctx, target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
 	} else {
-		session, err = lease.Start(target.Endpoint, target.Settings.Port, target.Settings.XrayPath, !m.foreground)
+		session, err = lease.StartContext(ctx, target.Endpoint, target.Settings.Port, target.Settings.XrayPath, !m.foreground)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := waitProxyReady(session, target.Settings.Port, signals); err != nil {
-		_ = session.Stop(time.Second)
+	if err := waitProxyReady(ctx, session, target.Settings.Port, signals); err != nil {
+		_ = session.StopContext(ctx, time.Second)
 		return nil, err
 	}
 	return session, nil
 }
 
 func (m *manager) reload(
+	ctx context.Context,
 	lease *xray.Lease,
 	currentSession *xray.Session,
 	currentTarget application.RuntimeTarget,
 	currentActive application.ActiveRuntime,
+	expectedEndpointID string,
 ) (*xray.Session, application.RuntimeTarget, application.ActiveRuntime, error, bool) {
-	candidate, err := m.service.RuntimeTarget()
+	candidate, err := m.runtimeTarget(expectedEndpointID)
 	if err != nil {
 		_ = m.log.event("reload_rejected", "error", err.Error())
 		return currentSession, currentTarget, currentActive, err, false
@@ -214,7 +553,8 @@ func (m *manager) reload(
 		_ = m.log.event("reload_unchanged")
 		return currentSession, currentTarget, currentActive, nil, false
 	}
-	if err := lease.ValidateCandidate(
+	if err := lease.ValidateCandidateContext(
+		ctx,
 		candidate.Endpoint,
 		candidate.Settings.Port,
 		candidate.Settings.XrayPath,
@@ -223,17 +563,17 @@ func (m *manager) reload(
 		_ = m.log.event("reload_rejected", "error", err.Error())
 		return currentSession, currentTarget, currentActive, err, false
 	}
-	if err := currentSession.Stop(proxyStopTimeout); err != nil {
+	if err := currentSession.StopContext(ctx, proxyStopTimeout); err != nil {
 		_ = m.log.event("reload_stop_failed", "error", err.Error())
 		return currentSession, currentTarget, currentActive, err, false
 	}
-	newSession, startErr := m.startTarget(lease, candidate, nil, true)
+	newSession, startErr := m.startTarget(ctx, lease, candidate, nil, true)
 	if startErr == nil {
-		newActive := activeRuntime(candidate)
+		newActive := activeRuntime(candidate, m.runtimeMode())
 		_ = m.log.event("reload_applied", "source", newActive.Source, "server", newActive.Server, "port", fmt.Sprint(newActive.Port))
 		return newSession, candidate, newActive, nil, false
 	}
-	rollbackSession, rollbackErr := m.startTarget(lease, currentTarget, nil, true)
+	rollbackSession, rollbackErr := m.startTarget(ctx, lease, currentTarget, nil, true)
 	if rollbackErr == nil {
 		_ = m.log.event("reload_rolled_back", "error", startErr.Error())
 		return rollbackSession, currentTarget, currentActive,
@@ -244,6 +584,13 @@ func (m *manager) reload(
 	return nil, currentTarget, currentActive, combined, true
 }
 
+func (m *manager) runtimeTarget(expectedEndpointID string) (application.RuntimeTarget, error) {
+	if expectedEndpointID == "" {
+		return m.service.RuntimeTarget()
+	}
+	return m.service.RuntimeTargetExpected(expectedEndpointID)
+}
+
 func targetsEqual(left, right application.RuntimeTarget) bool {
 	return left.Selection.Source == right.Selection.Source &&
 		left.Selection.EndpointID == right.Selection.EndpointID &&
@@ -252,7 +599,7 @@ func targetsEqual(left, right application.RuntimeTarget) bool {
 		left.Settings.XrayPath == right.Settings.XrayPath
 }
 
-func activeRuntime(target application.RuntimeTarget) application.ActiveRuntime {
+func activeRuntime(target application.RuntimeTarget, mode application.RuntimeMode) application.ActiveRuntime {
 	return application.ActiveRuntime{
 		Source:     target.Selection.Source,
 		Server:     target.Selection.Name,
@@ -260,14 +607,29 @@ func activeRuntime(target application.RuntimeTarget) application.ActiveRuntime {
 		Port:       target.Settings.Port,
 		XrayPath:   target.Settings.XrayPath,
 		StartedAt:  time.Now().UTC(),
+		Mode:       mode,
+		Health:     application.RuntimeHealthReady,
 	}
 }
 
-func waitProxyReady(session *xray.Session, port int, signals <-chan os.Signal) error {
+func activeTUNRuntime(target application.RuntimeTarget, plan tun.Plan) application.ActiveRuntime {
+	return activeTUNRuntimeFromPlan(activeRuntime(target, application.RuntimeModeTUN), plan)
+}
+
+func (m *manager) runtimeMode() application.RuntimeMode {
+	if m.mode.Valid() {
+		return m.mode
+	}
+	return application.RuntimeModeNormal
+}
+
+func waitProxyReady(ctx context.Context, session *xray.Session, port int, signals <-chan os.Signal) error {
 	deadline := time.Now().Add(proxyReadyTimeout)
 	address := fmt.Sprintf("127.0.0.1:%d", port)
 	for time.Now().Before(deadline) {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case received := <-signals:
 			systemSignal, ok := received.(syscall.Signal)
 			if !ok {
@@ -286,12 +648,32 @@ func waitProxyReady(session *xray.Session, port int, signals <-chan os.Signal) e
 		}
 		connection, err := net.DialTimeout("tcp4", address, 100*time.Millisecond)
 		if err == nil {
+			if err := negotiateSOCKS5(connection); err == nil {
+				_ = connection.Close()
+				return nil
+			}
 			_ = connection.Close()
-			return nil
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	return fmt.Errorf("Xray did not open local proxy %s within %s", address, proxyReadyTimeout)
+}
+
+func negotiateSOCKS5(connection net.Conn) error {
+	if err := connection.SetDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		return err
+	}
+	if _, err := connection.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return err
+	}
+	response := make([]byte, 2)
+	if _, err := io.ReadFull(connection, response); err != nil {
+		return err
+	}
+	if response[0] != 0x05 || response[1] != 0x00 {
+		return errors.New("local proxy did not complete the SOCKS5 no-auth handshake")
+	}
+	return nil
 }
 
 func listenControl(path string) (net.Listener, error) {
@@ -345,7 +727,7 @@ func acceptConnections(listener net.Listener, results chan<- acceptResult) {
 }
 
 func readControlRequest(connection net.Conn) (controlRequest, error) {
-	if err := connection.SetDeadline(time.Now().Add(controlTimeout)); err != nil {
+	if err := connection.SetDeadline(time.Now().Add(controlReadTimeout)); err != nil {
 		return controlRequest{}, fmt.Errorf("set control deadline: %w", err)
 	}
 	decoder := json.NewDecoder(io.LimitReader(connection, maxControlMessage))
@@ -356,6 +738,9 @@ func readControlRequest(connection net.Conn) (controlRequest, error) {
 	}
 	if request.Version != controlProtocolVersion {
 		return controlRequest{}, fmt.Errorf("unsupported control protocol version %d", request.Version)
+	}
+	if err := validateControlRequest(request); err != nil {
+		return controlRequest{}, err
 	}
 	return request, nil
 }

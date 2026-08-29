@@ -41,3 +41,30 @@ func TestGeneratedConfigsAcceptedByInstalledXray(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratedTUNConfigAcceptedByInstalledXray(t *testing.T) {
+	if os.Getenv("LUCH_XRAY_INTEGRATION") != "1" {
+		t.Skip("set LUCH_XRAY_INTEGRATION=1 to validate generated JSON with installed Xray")
+	}
+	executable, err := exec.LookPath("xray")
+	if err != nil {
+		t.Skip("xray is not installed in PATH")
+	}
+	data, err := RenderTUN(
+		endpoint("vless://"+testUUID+"@example.test:443?security=tls&type=tcp"),
+		18080,
+		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "xray-tun.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	protobufPath := filepath.Join(t.TempDir(), "xray-tun.pb")
+	command := exec.Command(executable, "convert", "pb", "-outpbfile", protobufPath, path)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("Xray rejected generated TUN schema: %v\n%s", err, output)
+	}
+}

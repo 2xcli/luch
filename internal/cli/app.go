@@ -107,10 +107,13 @@ func (a *App) Run(args []string) error {
 		}
 		return a.status()
 	case "start":
-		if len(args) != 1 {
-			return usage("start does not accept arguments")
+		mode := application.RuntimeModeNormal
+		if len(args) == 2 && args[1] == "--tun" {
+			mode = application.RuntimeModeTUN
+		} else if len(args) != 1 {
+			return usage("usage: luch start [--tun]")
 		}
-		return a.start()
+		return a.start(mode)
 	case "stop":
 		if len(args) != 1 {
 			return usage("stop does not accept arguments")
@@ -214,11 +217,35 @@ func (a *App) listEndpoints(sourceName string) error {
 }
 
 func (a *App) use(sourceName string, number int) error {
-	selected, err := a.service.Use(sourceName, number)
-	if err != nil {
-		return err
+	result, applyErr := a.service.UseAndApply(sourceName, number, a.control)
+	selected := result.Selection
+	if selected.EndpointID == "" {
+		return applyErr
 	}
-	_, err = fmt.Fprintf(a.out, "Selected [%s] %s.\n", selected.Source, selected.Name)
+	if !result.RuntimeObserved && a.control != nil {
+		if _, err := fmt.Fprintf(a.out, "Selected [%s] %s, but the runtime state could not be inspected.\n", selected.Source, selected.Name); err != nil {
+			return err
+		}
+		return applyErr
+	}
+	if !result.ManagerRunning {
+		if _, err := fmt.Fprintf(a.out, "Selected [%s] %s. It will be used on next start.\n", selected.Source, selected.Name); err != nil {
+			return err
+		}
+		return applyErr
+	}
+	if applyErr != nil {
+		if _, err := fmt.Fprintf(a.out, "Selected [%s] %s, but it could not be applied to the running runtime.\n", selected.Source, selected.Name); err != nil {
+			return err
+		}
+		if result.Active != nil {
+			if _, err := fmt.Fprintf(a.out, "Active server remains [%s] %s.\n", result.Active.Source, result.Active.Server); err != nil {
+				return err
+			}
+		}
+		return applyErr
+	}
+	_, err := fmt.Fprintf(a.out, "Selected and applied [%s] %s.\n", selected.Source, selected.Name)
 	return err
 }
 
@@ -240,9 +267,18 @@ func (a *App) status() error {
 		return err
 	}
 	if active == nil {
-		_, err = fmt.Fprintf(a.out, "Luch: stopped\nConfigured proxy: %s\nXray: %s\nSelected server: %s\n",
-			configured.ProxyAddress, configured.XrayPath, selected)
-		return err
+		if _, err = fmt.Fprintf(a.out, "Luch: stopped\nConfigured proxy: %s\nXray: %s\nSelected server: %s\n",
+			configured.ProxyAddress, configured.XrayPath, selected); err != nil {
+			return err
+		}
+		residue, err := a.control.StoppedTUNStatus()
+		if err != nil {
+			return err
+		}
+		return a.printStoppedTUNStatus(residue)
+	}
+	if active.Mode == application.RuntimeModeTUN {
+		return a.tunStatus(configured, selected, active)
 	}
 	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
 	serverMatches := configured.Selected != nil &&
@@ -281,6 +317,43 @@ func (a *App) status() error {
 	return err
 }
 
+func (a *App) printStoppedTUNStatus(status application.StoppedTUNStatus) error {
+	var message string
+	switch status.Kind {
+	case application.TUNResidueNone:
+		return nil
+	case application.TUNResidueStaleRecord:
+		message = "TUN recovery: stale record; no live Luch network state found."
+	case application.TUNResidueOwned:
+		message = "TUN recovery: verified Luch-owned residue detected; manual review required."
+	case application.TUNResidueSuspicious:
+		message = "TUN recovery: suspicious unknown state detected; no cleanup attempted."
+	case application.TUNResidueInspectionFailed:
+		message = "TUN recovery: inspection failed; no cleanup attempted."
+	default:
+		return errors.New("unknown stopped TUN recovery state")
+	}
+	if _, err := fmt.Fprintln(a.out, message); err != nil {
+		return err
+	}
+	if status.InterfacePresent {
+		if _, err := fmt.Fprintln(a.out, "TUN interface: luch0 present"); err != nil {
+			return err
+		}
+	}
+	if status.IPv4Routes > 0 {
+		if _, err := fmt.Fprintf(a.out, "IPv4 TUN routes (main table): %d present\n", status.IPv4Routes); err != nil {
+			return err
+		}
+	}
+	if status.IPv6Routes > 0 {
+		if _, err := fmt.Fprintf(a.out, "IPv6 TUN routes (main table): %d present\n", status.IPv6Routes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *App) run() error {
 	if a.control != nil {
 		return a.control.RunForeground()
@@ -291,16 +364,100 @@ func (a *App) run() error {
 	})
 }
 
-func (a *App) start() error {
+func (a *App) start(mode application.RuntimeMode) error {
 	if a.control == nil {
 		return errors.New("background runtime control is not configured")
 	}
-	active, err := a.control.Start()
+	active, err := a.control.Start(mode)
 	if err != nil {
+		return err
+	}
+	if active.Mode == application.RuntimeModeTUN {
+		dns, err := formatDNSPolicy(active.DNSPolicy)
+		if err != nil {
+			return err
+		}
+		ipv4, err := formatRoutingState(active.IPv4Routing)
+		if err != nil {
+			return err
+		}
+		ipv6, err := formatRoutingState(active.IPv6Routing)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(a.out,
+			"Luch: running\nMode: TUN\nActive server: [%s] %s\nLocal proxy: 127.0.0.1:%d\nTUN interface: %s\nIPv4 TUN routes (main table): %s\nIPv6 TUN routes (main table): %s\nSystem DNS: %s\n",
+			active.Source, active.Server, active.Port, active.TUNInterface,
+			ipv4, ipv6, dns)
 		return err
 	}
 	_, err = fmt.Fprintf(a.out, "Started [%s] %s on 127.0.0.1:%d.\n", active.Source, active.Server, active.Port)
 	return err
+}
+
+func (a *App) tunStatus(configured application.Status, selected string, active *application.ActiveRuntime) error {
+	dns, err := formatDNSPolicy(active.DNSPolicy)
+	if err != nil {
+		return err
+	}
+	ipv4, err := formatRoutingState(active.IPv4Routing)
+	if err != nil {
+		return err
+	}
+	ipv6, err := formatRoutingState(active.IPv6Routing)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(a.out, "Luch: running\nMode: TUN\nHealth: %s\n", active.Health); err != nil {
+		return err
+	}
+	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
+	serverMatches := configured.Selected != nil &&
+		configured.Selected.Source == active.Source &&
+		configured.Selected.EndpointID == active.EndpointID
+	if serverMatches {
+		if _, err := fmt.Fprintf(a.out, "Server: %s\n", activeServer); err != nil {
+			return err
+		}
+	} else if _, err := fmt.Fprintf(a.out, "Active server: %s\nSelected server: %s (reload required)\n", activeServer, selected); err != nil {
+		return err
+	}
+	activeProxy := fmt.Sprintf("127.0.0.1:%d", active.Port)
+	if configured.ProxyAddress == activeProxy {
+		if _, err := fmt.Fprintf(a.out, "Local proxy: %s\n", activeProxy); err != nil {
+			return err
+		}
+	} else if _, err := fmt.Fprintf(a.out, "Active local proxy: %s\nConfigured local proxy: %s (reload required)\n", activeProxy, configured.ProxyAddress); err != nil {
+		return err
+	}
+	if configured.XrayPath == active.XrayPath {
+		if _, err := fmt.Fprintf(a.out, "Xray: %s\n", active.XrayPath); err != nil {
+			return err
+		}
+	} else if _, err := fmt.Fprintf(a.out, "Active Xray: %s\nConfigured Xray: %s (reload required)\n", active.XrayPath, configured.XrayPath); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(a.out,
+		"TUN interface: %s\nIPv4 TUN routes (main table): %s\nIPv6 TUN routes (main table): %s\nSystem DNS: %s\n",
+		active.TUNInterface, ipv4, ipv6, dns)
+	return err
+}
+
+func formatDNSPolicy(policy application.DNSPolicy) (string, error) {
+	if policy != application.DNSPolicyUnchangedSystem {
+		return "", fmt.Errorf("unknown runtime DNS policy %q", policy)
+	}
+	return "unchanged by Luch", nil
+}
+
+func formatRoutingState(state application.RoutingState) (string, error) {
+	switch state {
+	case application.RoutingInactive, application.RoutingReady, application.RoutingUnavailable,
+		application.RoutingDirectByPolicy, application.RoutingFailed:
+		return string(state), nil
+	default:
+		return "", fmt.Errorf("unknown runtime routing state %q", state)
+	}
 }
 
 func (a *App) stop() error {
@@ -525,6 +682,7 @@ Available commands:
   luch use SOURCE NUMBER    select an endpoint
   luch status               show effective proxy settings and selection
   luch start                start Luch in the background
+  luch start --tun          start explicit TUN mode in the background
   luch stop                 stop the running Luch manager
   luch reload               apply selected server and runtime settings
   luch logs                 show bounded lifecycle diagnostics

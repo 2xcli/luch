@@ -96,3 +96,49 @@ func TestRenderRejectsUnsupportedProtocolAndPort(t *testing.T) {
 		t.Fatal("invalid local port was rendered")
 	}
 }
+
+func TestRenderTUNKeepsLoopbackInboundAndLeavesHostSetupExternal(t *testing.T) {
+	link := "vless://" + testUUID + "@example.test:443?security=tls&type=tcp"
+	data, err := RenderTUN(endpoint(link), 10808, TUNRenderOptions{
+		InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "enp14s0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	for _, want := range []string{
+		`"listen": "127.0.0.1"`,
+		`"protocol": "socks"`,
+		`"protocol": "tun"`,
+		`"name": "luch0"`,
+		`"mtu": 1500`,
+		`"autoOutboundsInterface": "enp14s0"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("TUN config does not contain %q:\n%s", want, text)
+		}
+	}
+	for _, forbidden := range []string{`"gateway"`, `"dns"`, `"autoSystemRoutingTable"`} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("TUN config contains host-managed field %q:\n%s", forbidden, text)
+		}
+	}
+}
+
+func TestRenderTUNRejectsUnsafePhysicalInterface(t *testing.T) {
+	link := endpoint("vless://" + testUUID + "@example.test:443")
+	for _, name := range []string{"", "bad/name", "white space", "interface-name-that-is-too-long"} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := RenderTUN(link, 10808, TUNRenderOptions{
+				InterfaceName: "luch0", MTU: 1500, PhysicalInterface: name,
+			}); err == nil {
+				t.Fatalf("physical interface %q was accepted", name)
+			}
+		})
+	}
+	if _, err := RenderTUN(link, 10808, TUNRenderOptions{
+		InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "luch0",
+	}); err == nil {
+		t.Fatal("same TUN and physical interface was accepted")
+	}
+}

@@ -26,14 +26,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "luch: %v\n", err)
 		os.Exit(1)
 	}
-	if background.IsBackgroundEntrypoint(os.Args[1:]) {
+	if mode, ok := background.BackgroundEntrypointMode(os.Args[1:]); ok {
 		ready := os.NewFile(uintptr(3), "luch-readiness")
 		if ready == nil {
 			fmt.Fprintln(os.Stderr, "luch: background readiness descriptor is missing")
 			os.Exit(1)
 		}
 		defer ready.Close()
-		if err := program.control.ServeBackground(ready); err != nil {
+		if err := program.control.ServeBackground(ready, mode); err != nil {
 			fmt.Fprintf(os.Stderr, "luch: %v\n", err)
 			os.Exit(cli.ExitCode(err))
 		}

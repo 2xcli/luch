@@ -65,6 +65,14 @@ type Selection struct {
 	EndpointID string
 }
 
+type UseResult struct {
+	Selection       Selection
+	RuntimeObserved bool
+	ManagerRunning  bool
+	Applied         bool
+	Active          *ActiveRuntime
+}
+
 type Settings struct {
 	Port     int
 	XrayPath string
@@ -188,6 +196,38 @@ func (s *Service) Use(sourceName string, number int) (Selection, error) {
 	return Selection{Source: sourceName, Name: selected.Name, EndpointID: selected.ID}, nil
 }
 
+// UseAndApply stores the desired stable selection first. A stopped runtime is
+// never started; an active manager receives an expected-ID guarded apply.
+func (s *Service) UseAndApply(sourceName string, number int, control RuntimeControl) (UseResult, error) {
+	selected, err := s.Use(sourceName, number)
+	if err != nil {
+		return UseResult{}, err
+	}
+	result := UseResult{Selection: selected}
+	if control == nil {
+		return result, nil
+	}
+	active, err := control.Active()
+	if err != nil {
+		return result, fmt.Errorf("inspect running Luch after selection: %w", err)
+	}
+	result.RuntimeObserved = true
+	if active == nil {
+		return result, nil
+	}
+	result.ManagerRunning = true
+	applied, err := control.ApplySelection(selected.EndpointID)
+	result.Active = applied
+	if err != nil {
+		return result, err
+	}
+	if applied == nil {
+		return result, errors.New("running Luch returned no active runtime after selection apply")
+	}
+	result.Applied = true
+	return result, nil
+}
+
 func (s *Service) Status() (Status, error) {
 	settings, err := s.Settings()
 	if err != nil {
@@ -237,6 +277,17 @@ func (s *Service) RuntimeTarget() (RuntimeTarget, error) {
 		Endpoint:  selected.endpoint,
 		Settings:  settings,
 	}, nil
+}
+
+func (s *Service) RuntimeTargetExpected(expectedEndpointID string) (RuntimeTarget, error) {
+	target, err := s.RuntimeTarget()
+	if err != nil {
+		return RuntimeTarget{}, err
+	}
+	if expectedEndpointID == "" || target.Selection.EndpointID != expectedEndpointID {
+		return RuntimeTarget{}, errors.New("selected server changed before runtime apply; retry luch use")
+	}
+	return target, nil
 }
 
 func (s *Service) Run(beforeStart func(Selection) error) error {

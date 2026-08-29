@@ -1,6 +1,7 @@
 package background
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,34 +13,49 @@ import (
 
 	"luch/internal/application"
 	"luch/internal/storage"
+	"luch/internal/tun"
 	"luch/internal/xray"
 )
 
 const backgroundEntrypoint = "__background"
 
-const backgroundReadinessTimeout = 20 * time.Second
-
-func IsBackgroundEntrypoint(args []string) bool {
-	return len(args) == 1 && args[0] == backgroundEntrypoint
+func BackgroundEntrypointMode(args []string) (application.RuntimeMode, bool) {
+	if len(args) != 2 || args[0] != backgroundEntrypoint {
+		return "", false
+	}
+	mode := application.RuntimeMode(args[1])
+	return mode, mode.Valid()
 }
 
 type Controller struct {
-	paths   storage.Paths
-	service *application.Service
-	out     io.Writer
-	errOut  io.Writer
+	paths    storage.Paths
+	service  *application.Service
+	out      io.Writer
+	errOut   io.Writer
+	observer tunResidueObserver
+}
+
+type tunResidueObserver interface {
+	Observe(context.Context, *tun.RecoveryEvidence) (tun.ResidueObservation, error)
 }
 
 func NewController(paths storage.Paths, service *application.Service, out, errOut io.Writer) *Controller {
-	return &Controller{paths: paths, service: service, out: out, errOut: errOut}
+	client := tun.NewClient()
+	return &Controller{
+		paths: paths, service: service, out: out, errOut: errOut,
+		observer: tun.NewObserver(client),
+	}
 }
 
 func (c *Controller) RunForeground() error {
 	runtime := xray.NewRuntime(c.paths.RuntimeDir, c.paths.XrayConfig, c.out, c.errOut)
-	return c.newManager(runtime, true).serve(nil)
+	return c.newManager(runtime, true, application.RuntimeModeNormal).serve(nil)
 }
 
-func (c *Controller) Start() (application.ActiveRuntime, error) {
+func (c *Controller) Start(mode application.RuntimeMode) (application.ActiveRuntime, error) {
+	if !mode.Valid() {
+		return application.ActiveRuntime{}, fmt.Errorf("unsupported runtime mode %q", mode)
+	}
 	active, err := c.Active()
 	if err != nil {
 		return application.ActiveRuntime{}, err
@@ -47,7 +63,7 @@ func (c *Controller) Start() (application.ActiveRuntime, error) {
 	if active != nil {
 		return application.ActiveRuntime{}, errors.New("Luch is already running")
 	}
-	if err := c.log().event("start_requested"); err != nil {
+	if err := c.log().event("start_requested", "mode", string(mode)); err != nil {
 		return application.ActiveRuntime{}, err
 	}
 	executable, err := os.Executable()
@@ -70,7 +86,7 @@ func (c *Controller) Start() (application.ActiveRuntime, error) {
 		nullInput.Close()
 		return application.ActiveRuntime{}, err
 	}
-	command := exec.Command(executable, backgroundEntrypoint)
+	command := exec.Command(executable, backgroundEntrypoint, string(mode))
 	command.Dir = "/"
 	command.Stdin = nullInput
 	command.Stdout = logOutput
@@ -86,7 +102,7 @@ func (c *Controller) Start() (application.ActiveRuntime, error) {
 	readyWrite.Close()
 	nullInput.Close()
 	logOutput.Close()
-	if err := readyRead.SetReadDeadline(time.Now().Add(backgroundReadinessTimeout)); err != nil {
+	if err := readyRead.SetReadDeadline(time.Now().Add(lifecycleBudget(mode) + controlTransportSlack)); err != nil {
 		stopStartedCommand(command)
 		return application.ActiveRuntime{}, fmt.Errorf("set background readiness deadline: %w", err)
 	}
@@ -136,6 +152,14 @@ func (c *Controller) Reload() (application.ActiveRuntime, error) {
 	return *response.Active, nil
 }
 
+func (c *Controller) ApplySelection(expectedEndpointID string) (*application.ActiveRuntime, error) {
+	response, err := c.client().applySelection(expectedEndpointID)
+	if isNotRunning(err) {
+		return nil, errors.New("Luch stopped before the selected server could be applied")
+	}
+	return response.Active, err
+}
+
 func (c *Controller) Active() (*application.ActiveRuntime, error) {
 	response, err := c.client().call("status")
 	if isNotRunning(err) {
@@ -147,12 +171,59 @@ func (c *Controller) Active() (*application.ActiveRuntime, error) {
 	return response.Active, nil
 }
 
+func (c *Controller) StoppedTUNStatus() (application.StoppedTUNStatus, error) {
+	result := application.StoppedTUNStatus{Kind: application.TUNResidueNone}
+	record, err := storage.NewTUNRecoveryStore(c.paths.TUNRecoveryFile).Read()
+	if err != nil {
+		result.Kind = application.TUNResidueInspectionFailed
+		return result, nil
+	}
+	var evidence *tun.RecoveryEvidence
+	if record != nil {
+		evidence = &tun.RecoveryEvidence{
+			TransactionID: record.TransactionID, InterfaceIndex: record.InterfaceIndex,
+			Families: tun.AddressFamilies{IPv4: record.IPv4, IPv6: record.IPv6},
+		}
+	}
+	if c.observer == nil {
+		result.Kind = application.TUNResidueInspectionFailed
+		return result, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), statusOperationBudget)
+	defer cancel()
+	observed, err := c.observer.Observe(ctx, evidence)
+	if err != nil {
+		result.Kind = application.TUNResidueInspectionFailed
+		return result, nil
+	}
+	result.RecordPresent = observed.RecordPresent
+	result.InterfacePresent = observed.InterfacePresent
+	result.IPv4Routes = observed.IPv4Routes
+	result.IPv6Routes = observed.IPv6Routes
+	switch observed.Kind {
+	case tun.ResidueNone:
+		result.Kind = application.TUNResidueNone
+	case tun.ResidueStale:
+		result.Kind = application.TUNResidueStaleRecord
+	case tun.ResidueOwned:
+		result.Kind = application.TUNResidueOwned
+	case tun.ResidueSuspicious:
+		result.Kind = application.TUNResidueSuspicious
+	default:
+		result.Kind = application.TUNResidueInspectionFailed
+	}
+	return result, nil
+}
+
 func (c *Controller) Logs() (string, error) {
 	return c.log().tail()
 }
 
 // ServeBackground is called only by the hidden child entrypoint created by Start.
-func (c *Controller) ServeBackground(ready io.Writer) error {
+func (c *Controller) ServeBackground(ready io.Writer, mode application.RuntimeMode) error {
+	if !mode.Valid() {
+		return fmt.Errorf("unsupported background runtime mode %q", mode)
+	}
 	runtime := xray.NewRuntime(c.paths.RuntimeDir, c.paths.XrayConfig, nil, nil)
 	notified := false
 	notify := func(response controlResponse) {
@@ -165,14 +236,31 @@ func (c *Controller) ServeBackground(ready io.Writer) error {
 			_ = closer.Close()
 		}
 	}
-	return c.newManager(runtime, false).serve(notify)
+	return c.newManager(runtime, false, mode).serve(notify)
 }
 
-func (c *Controller) newManager(runtime *xray.Runtime, foreground bool) *manager {
+func (c *Controller) newManager(runtime *xray.Runtime, foreground bool, mode application.RuntimeMode) *manager {
 	return &manager{
 		service: c.service, runtime: runtime, paths: c.paths,
-		log: c.log(), output: c.out, foreground: foreground,
+		log: c.log(), output: c.out, foreground: foreground, mode: mode,
+		tunBackend: tun.NewBackend(tun.NewClient()),
+		recovery:   storageTUNRecovery{store: storage.NewTUNRecoveryStore(c.paths.TUNRecoveryFile)},
 	}
+}
+
+type storageTUNRecovery struct {
+	store *storage.TUNRecoveryStore
+}
+
+func (r storageTUNRecovery) Write(prepared tun.Prepared, plan tun.Plan) error {
+	return r.store.Write(storage.TUNRecoveryRecord{
+		TransactionID: prepared.TransactionID, InterfaceIndex: prepared.InterfaceIndex,
+		IPv4: plan.Families.IPv4, IPv6: plan.Families.IPv6,
+	})
+}
+
+func (r storageTUNRecovery) Remove() error {
+	return r.store.Remove()
 }
 
 func (c *Controller) client() client {

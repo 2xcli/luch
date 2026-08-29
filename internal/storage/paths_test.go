@@ -28,6 +28,9 @@ func TestResolvePathsUsesXDGAndSafeRuntimeFallback(t *testing.T) {
 	if paths.ControlSocket != filepath.Join(home, "state", "luch", "runtime", "control.sock") {
 		t.Fatalf("control socket fallback = %q", paths.ControlSocket)
 	}
+	if paths.TUNRecoveryFile != filepath.Join(home, "state", "luch", "runtime", "tun-recovery.json") {
+		t.Fatalf("TUN recovery fallback = %q", paths.TUNRecoveryFile)
+	}
 	if paths.LogFile != filepath.Join(home, "state", "luch", "luch.log") {
 		t.Fatalf("log path = %q", paths.LogFile)
 	}
@@ -42,6 +45,9 @@ func TestResolvePathsUsesXDGAndSafeRuntimeFallback(t *testing.T) {
 	}
 	if paths.ControlSocket != filepath.Join(string(filepath.Separator), "run", "user", "1000", "luch", "control.sock") {
 		t.Fatalf("control socket path = %q", paths.ControlSocket)
+	}
+	if paths.TUNRecoveryFile != filepath.Join(string(filepath.Separator), "run", "user", "1000", "luch", "tun-recovery.json") {
+		t.Fatalf("TUN recovery path = %q", paths.TUNRecoveryFile)
 	}
 }
 
