@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/domain"
 	"luch/internal/runtimeguard"
 	"luch/internal/storage"
 	"luch/internal/tun"
@@ -22,8 +23,9 @@ import (
 )
 
 const (
-	proxyReadyTimeout = 5 * time.Second
-	proxyStopTimeout  = 5 * time.Second
+	proxyReadyTimeout          = 5 * time.Second
+	proxyStopTimeout           = 5 * time.Second
+	tunServerResolutionTimeout = 5 * time.Second
 )
 
 type manager struct {
@@ -37,6 +39,7 @@ type manager struct {
 	tunBackend       tunTransactionBackend
 	recovery         tunRecoveryRecorder
 	verifyTUNTraffic func(context.Context, string, string) error
+	resolveTUNServer func(context.Context, domain.Endpoint, xray.TUNIPFamilies) (*xray.TUNServerResolution, error)
 }
 
 type acceptResult struct {
@@ -348,12 +351,15 @@ func (m *manager) startTUNTarget(
 	signals <-chan os.Signal,
 ) (*tunTransaction, *xray.Session, error) {
 	var session *xray.Session
+	var renderOptions xray.TUNRenderOptions
 	transaction, err := startTUNTransaction(
 		ctx,
 		m.tunBackend,
 		m.recovery,
 		func(plan tun.Plan) error {
-			return m.validateTUNPlan(ctx, lease, target, plan, 0)
+			var validateErr error
+			renderOptions, validateErr = m.validateTUNPlan(ctx, lease, target, plan, 0)
+			return validateErr
 		},
 		func(prepared *tun.Prepared, plan tun.Plan) (tunManagedCore, error) {
 			descriptor := prepared.Descriptor
@@ -364,10 +370,7 @@ func (m *manager) startTUNTarget(
 				target.Endpoint,
 				target.Settings.Port,
 				target.Settings.XrayPath,
-				xray.TUNRenderOptions{
-					InterfaceName: tun.InterfaceName, MTU: tun.InterfaceMTU,
-					PhysicalInterface: plan.PhysicalInterface,
-				},
+				renderOptions,
 				descriptor,
 			)
 			return session, startErr
@@ -408,18 +411,36 @@ func (m *manager) validateTUNPlan(
 	target application.RuntimeTarget,
 	plan tun.Plan,
 	activePort int,
-) error {
-	return lease.ValidateTUNCandidateContext(
+) (xray.TUNRenderOptions, error) {
+	options := xray.TUNRenderOptions{
+		InterfaceName: tun.InterfaceName, MTU: tun.InterfaceMTU,
+		PhysicalInterface: plan.PhysicalInterface,
+	}
+	if m.resolveTUNServer == nil {
+		return xray.TUNRenderOptions{}, errors.New("TUN server resolver is unavailable")
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, tunServerResolutionTimeout)
+	resolution, err := m.resolveTUNServer(
+		resolveCtx,
+		target.Endpoint,
+		xray.TUNIPFamilies{IPv4: plan.Families.IPv4, IPv6: plan.Families.IPv6},
+	)
+	cancel()
+	if err != nil {
+		return xray.TUNRenderOptions{}, fmt.Errorf("resolve selected TUN server before route activation: %w", err)
+	}
+	options.ServerResolution = resolution
+	if err := lease.ValidateTUNCandidateContext(
 		ctx,
 		target.Endpoint,
 		target.Settings.Port,
 		target.Settings.XrayPath,
-		xray.TUNRenderOptions{
-			InterfaceName: tun.InterfaceName, MTU: tun.InterfaceMTU,
-			PhysicalInterface: plan.PhysicalInterface,
-		},
+		options,
 		activePort,
-	)
+	); err != nil {
+		return xray.TUNRenderOptions{}, err
+	}
+	return options, nil
 }
 
 func (m *manager) reloadTUN(
@@ -445,7 +466,7 @@ func (m *manager) reloadTUN(
 		err = candidatePlan.Families.Validate()
 	}
 	if err == nil {
-		err = m.validateTUNPlan(ctx, lease, candidate, candidatePlan, currentTarget.Settings.Port)
+		_, err = m.validateTUNPlan(ctx, lease, candidate, candidatePlan, currentTarget.Settings.Port)
 	}
 	if err != nil {
 		_ = m.log.event("reload_rejected", "mode", "tun", "error", err.Error())

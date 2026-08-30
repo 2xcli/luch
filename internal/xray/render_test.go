@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/json"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -15,6 +16,16 @@ const (
 
 func endpoint(link string) domain.Endpoint {
 	return domain.Endpoint{Protocol: domain.ProtocolVLESS, Link: link}
+}
+
+func testTUNRenderOptions(physicalInterface string) TUNRenderOptions {
+	return TUNRenderOptions{
+		InterfaceName: "luch0", MTU: 1500, PhysicalInterface: physicalInterface,
+		ServerResolution: &TUNServerResolution{
+			Domain:    "example.test",
+			Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+		},
+	}
 }
 
 func TestRenderRealityGRPCUsesLoopbackMixedInbound(t *testing.T) {
@@ -101,6 +112,12 @@ func TestRenderTUNKeepsLoopbackInboundAndLeavesHostSetupExternal(t *testing.T) {
 	link := "vless://" + testUUID + "@example.test:443?security=tls&type=tcp"
 	data, err := RenderTUN(endpoint(link), 10808, TUNRenderOptions{
 		InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "enp14s0",
+		ServerResolution: &TUNServerResolution{
+			Domain: "example.test",
+			Addresses: []netip.Addr{
+				netip.MustParseAddr("192.0.2.20"), netip.MustParseAddr("192.0.2.10"),
+			},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -115,12 +132,18 @@ func TestRenderTUNKeepsLoopbackInboundAndLeavesHostSetupExternal(t *testing.T) {
 		`"autoOutboundsInterface": "enp14s0"`,
 		`"sockopt": {`,
 		`"interface": "enp14s0"`,
+		`"domainStrategy": "ForceIPv4"`,
+		`"dns": {`,
+		`"full:example.test": [`,
+		`"192.0.2.10"`,
+		`"192.0.2.20"`,
+		`"address": "example.test"`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("TUN config does not contain %q:\n%s", want, text)
 		}
 	}
-	for _, forbidden := range []string{`"gateway"`, `"dns"`, `"autoSystemRoutingTable"`} {
+	for _, forbidden := range []string{`"gateway"`, `"autoSystemRoutingTable"`} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("TUN config contains host-managed field %q:\n%s", forbidden, text)
 		}
@@ -135,8 +158,80 @@ func TestRenderNormalModeDoesNotBindOutboundInterface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), `"sockopt"`) || strings.Contains(string(data), `"interface"`) {
+	if strings.Contains(string(data), `"sockopt"`) || strings.Contains(string(data), `"interface"`) ||
+		strings.Contains(string(data), `"dns"`) || strings.Contains(string(data), `"domainStrategy"`) {
 		t.Fatalf("normal config contains a TUN outbound binding:\n%s", data)
+	}
+}
+
+func TestRenderTUNRequiresMatchingResolutionForHostname(t *testing.T) {
+	selected := endpoint("vless://" + testUUID + "@example.test:443")
+	options := TUNRenderOptions{
+		InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0",
+	}
+	if _, err := RenderTUN(selected, 10808, options); err == nil ||
+		!strings.Contains(err.Error(), "requires a pre-route DNS resolution") {
+		t.Fatalf("missing resolution error = %v", err)
+	}
+	options.ServerResolution = &TUNServerResolution{
+		Domain: "different.example", Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+	}
+	if _, err := RenderTUN(selected, 10808, options); err == nil ||
+		!strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched resolution error = %v", err)
+	}
+}
+
+func TestRenderTUNLiteralIPNeedsNoDNSPin(t *testing.T) {
+	data, err := RenderTUN(
+		endpoint("vless://"+testUUID+"@192.0.2.10:443"),
+		10808,
+		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"dns"`) || strings.Contains(string(data), `"domainStrategy"`) {
+		t.Fatalf("literal-IP TUN config contains a DNS pin:\n%s", data)
+	}
+}
+
+func TestRenderTUNChoosesStrategyFromPinnedFamilies(t *testing.T) {
+	tests := []struct {
+		name      string
+		addresses []netip.Addr
+		strategy  string
+	}{
+		{
+			name:      "IPv4",
+			addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			strategy:  "ForceIPv4",
+		},
+		{
+			name:      "IPv6",
+			addresses: []netip.Addr{netip.MustParseAddr("2001:db8::10")},
+			strategy:  "ForceIPv6",
+		},
+		{
+			name: "dual stack",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("2001:db8::10"),
+			},
+			strategy: "ForceIP",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, strategy, err := renderTUNServerResolution("example.test", &TUNServerResolution{
+				Domain: "example.test", Addresses: test.addresses,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strategy != test.strategy {
+				t.Fatalf("domain strategy = %q; want %q", strategy, test.strategy)
+			}
+		})
 	}
 }
 

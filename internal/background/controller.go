@@ -246,6 +246,7 @@ func (c *Controller) newManager(runtime *xray.Runtime, foreground bool, mode app
 		tunBackend:       tun.NewBackend(tun.NewClient()),
 		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(c.paths.TUNRecoveryFile)},
 		verifyTUNTraffic: runtime.VerifyProxyHTTPS,
+		resolveTUNServer: xray.ResolveTUNServer,
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -14,12 +15,17 @@ import (
 
 type document struct {
 	Log       logConfig  `json:"log"`
+	DNS       *dnsConfig `json:"dns,omitempty"`
 	Inbounds  []inbound  `json:"inbounds"`
 	Outbounds []outbound `json:"outbounds"`
 }
 
 type logConfig struct {
 	LogLevel string `json:"loglevel"`
+}
+
+type dnsConfig struct {
+	Hosts map[string][]string `json:"hosts"`
 }
 
 type inbound struct {
@@ -46,6 +52,7 @@ type TUNRenderOptions struct {
 	InterfaceName     string
 	MTU               int
 	PhysicalInterface string
+	ServerResolution  *TUNServerResolution
 }
 
 type outbound struct {
@@ -77,7 +84,8 @@ type streamSettings struct {
 }
 
 type socketOptions struct {
-	Interface string `json:"interface"`
+	Interface      string `json:"interface"`
+	DomainStrategy string `json:"domainStrategy,omitempty"`
 }
 
 type tlsSettings struct {
@@ -154,8 +162,16 @@ func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOption
 	if err != nil {
 		return nil, err
 	}
+	var dns *dnsConfig
 	if tunOptions != nil {
-		stream.SocketOptions = &socketOptions{Interface: tunOptions.PhysicalInterface}
+		var domainStrategy string
+		dns, domainStrategy, err = renderTUNServerResolution(config.Address, tunOptions.ServerResolution)
+		if err != nil {
+			return nil, err
+		}
+		stream.SocketOptions = &socketOptions{
+			Interface: tunOptions.PhysicalInterface, DomainStrategy: domainStrategy,
+		}
 	}
 
 	inbounds := []inbound{{
@@ -178,6 +194,7 @@ func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOption
 
 	result := document{
 		Log:      logConfig{LogLevel: "warning"},
+		DNS:      dns,
 		Inbounds: inbounds,
 		Outbounds: []outbound{{
 			Tag:      "proxy",
@@ -194,6 +211,52 @@ func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOption
 		return nil, fmt.Errorf("encode Xray configuration: %w", err)
 	}
 	return append(data, '\n'), nil
+}
+
+func renderTUNServerResolution(
+	serverAddress string,
+	resolution *TUNServerResolution,
+) (*dnsConfig, string, error) {
+	if address, err := netip.ParseAddr(serverAddress); err == nil {
+		if resolution != nil {
+			return nil, "", errors.New("literal TUN server IP cannot have a DNS resolution pin")
+		}
+		if !address.IsValid() || address.Zone() != "" {
+			return nil, "", errors.New("literal TUN server IP is invalid")
+		}
+		return nil, "", nil
+	}
+	if resolution == nil {
+		return nil, "", errors.New("domain-form TUN server requires a pre-route DNS resolution")
+	}
+	if resolution.Domain != serverAddress {
+		return nil, "", errors.New("TUN server DNS resolution does not match the selected endpoint")
+	}
+	addresses := normalizeTUNServerAddresses(
+		resolution.Addresses,
+		TUNIPFamilies{IPv4: true, IPv6: true},
+	)
+	if len(addresses) == 0 {
+		return nil, "", errors.New("TUN server DNS resolution contains no usable addresses")
+	}
+	if len(addresses) > maxTUNServerAddresses {
+		return nil, "", errors.New("TUN server DNS resolution contains too many addresses")
+	}
+	values := make([]string, 0, len(addresses))
+	hasIPv4 := false
+	hasIPv6 := false
+	for _, address := range addresses {
+		values = append(values, address.String())
+		hasIPv4 = hasIPv4 || address.Is4()
+		hasIPv6 = hasIPv6 || address.Is6()
+	}
+	domainStrategy := "ForceIP"
+	if hasIPv4 && !hasIPv6 {
+		domainStrategy = "ForceIPv4"
+	} else if hasIPv6 && !hasIPv4 {
+		domainStrategy = "ForceIPv6"
+	}
+	return &dnsConfig{Hosts: map[string][]string{"full:" + serverAddress: values}}, domainStrategy, nil
 }
 
 func validateTUNRenderOptions(options TUNRenderOptions) error {

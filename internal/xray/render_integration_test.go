@@ -53,7 +53,7 @@ func TestGeneratedTUNConfigAcceptedByInstalledXray(t *testing.T) {
 	data, err := RenderTUN(
 		endpoint("vless://"+testUUID+"@example.test:443?security=tls&type=tcp"),
 		18080,
-		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"},
+		testTUNRenderOptions("eth0"),
 	)
 	if err != nil {
 		t.Fatal(err)

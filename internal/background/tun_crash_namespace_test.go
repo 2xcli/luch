@@ -206,7 +206,7 @@ func TestNamespaceRealXrayTUNLifecycle(t *testing.T) {
 	defer lease.Close()
 	endpoint := domain.Endpoint{
 		Protocol: domain.ProtocolVLESS,
-		Link:     testLink("example.test", "real-xray"),
+		Link:     testLink("192.0.2.10", "real-xray"),
 	}
 	options := xray.TUNRenderOptions{
 		InterfaceName: tunproto.InterfaceName,
@@ -373,7 +373,7 @@ func runCrashManager(t *testing.T) {
 	session, err := lease.StartTUN(
 		domain.Endpoint{
 			Protocol: domain.ProtocolVLESS,
-			Link:     testLink("example.test", "crash"),
+			Link:     testLink("192.0.2.10", "crash"),
 		},
 		port, os.Getenv("LUCH_TUN_CRASH_XRAY"),
 		xray.TUNRenderOptions{InterfaceName: tunproto.InterfaceName, MTU: tunproto.InterfaceMTU, PhysicalInterface: "lo"},

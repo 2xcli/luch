@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,11 +31,12 @@ import (
 )
 
 const (
-	trafficVLESSAddress = "203.0.113.2"
-	trafficVLESSPort    = 24443
-	trafficHTTPPort     = 18080
-	trafficUDPPort      = 18081
-	trafficDNSPort      = 15353
+	trafficVLESSAddress  = "203.0.113.2"
+	trafficVLESSHostname = "vpn.bootstrap.luch.test"
+	trafficVLESSPort     = 24443
+	trafficHTTPPort      = 18080
+	trafficUDPPort       = 18081
+	trafficDNSPort       = 15353
 
 	trafficPublicIPv4 = "198.18.0.10"
 	trafficPublicIPv6 = "2001:db8:ffff::10"
@@ -99,7 +101,7 @@ func TestNamespaceTUNTrafficMatrix(t *testing.T) {
 		Link: fmt.Sprintf(
 			"vless://%s@%s:%d?encryption=none&security=none&type=tcp#tun-lab",
 			backgroundTestUUID,
-			trafficVLESSAddress,
+			trafficVLESSHostname,
 			trafficVLESSPort,
 		),
 	}
@@ -107,6 +109,10 @@ func TestNamespaceTUNTrafficMatrix(t *testing.T) {
 		InterfaceName:     tunproto.InterfaceName,
 		MTU:               tunproto.InterfaceMTU,
 		PhysicalInterface: "phys0",
+		ServerResolution: &xray.TUNServerResolution{
+			Domain:    trafficVLESSHostname,
+			Addresses: []netip.Addr{netip.MustParseAddr(trafficVLESSAddress)},
+		},
 	}
 	proxyPort := freePort(t)
 	if err := lease.ValidateTUNCandidate(endpoint, proxyPort, executable, options, 0); err != nil {
@@ -154,6 +160,9 @@ func TestNamespaceTUNTrafficMatrix(t *testing.T) {
 
 	t.Run("loop-avoidance-physical-binding", func(t *testing.T) {
 		assertUnboundEndpointUsesTUN(t, clientHandle, prepared.InterfaceIndex)
+		assertHTTPBody(t, net.JoinHostPort(trafficPublicIPv4, fmt.Sprint(trafficHTTPPort)), len(trafficBody))
+	})
+	t.Run("hostname-bootstrap-uses-pinned-address", func(t *testing.T) {
 		assertHTTPBody(t, net.JoinHostPort(trafficPublicIPv4, fmt.Sprint(trafficHTTPPort)), len(trafficBody))
 	})
 	t.Run("tcp-ipv4-mtu", func(t *testing.T) {

@@ -1,5 +1,6 @@
 # Build outputs and reports
 /luch
+/luch-tun-helper
 /dist/
 /coverage.out
 *.test

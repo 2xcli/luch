@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-08-29
+Last updated: 2026-08-30
 
 ## Status And Authority
 
@@ -8,8 +8,12 @@ Last updated: 2026-08-29
 - The redesign and clean repository reset were approved on 2026-08-23. The source tree contains only Luch; standalone and subscription-backed VLESS workflows, application-layer orchestration, local runtime checks, Xray rendering, and foreground execution are implemented.
 - `docs/03-luch-redesign.md` records the implemented core redesign,
   `docs/04-background-runtime.md` records the implemented background manager,
-  and `docs/05-xray-tun-background-mode.md` is the active staged TUN
-  implementation plan.
+  `docs/05-xray-tun-background-mode.md` records the staged TUN implementation,
+  `docs/06-compatibility-check-and-runtime-hardening.md` records the current
+  compatibility/check baseline, `docs/07-tun-host-connectivity-incident.md`
+  is the active TUN incident record, and `docs/09-v0.2.0-release-gate.md`
+  governs the pending smoke and release decision. Future configurable traffic
+  routing is recorded separately in `docs/10-configurable-routing.md`.
 - The owner will create the new repository. Its URL is publication metadata and may remain open; the stable Go module identity is `luch` and is not tied to a hosting account.
 
 ## Product Purpose
@@ -73,6 +77,11 @@ The main experience is:
   stores or pipes a sudo password and never runs a shell for TUN operations.
 - Firewall mutation, system-proxy mutation, GUI control, LAN gateway behavior,
   and non-loopback listeners remain out of scope.
+- The current generated Xray configuration has no user traffic-routing policy
+  and no direct outbound. Every connection that reaches Xray uses the selected
+  proxy outbound. A future routing feature must be explicitly user-configured,
+  must preserve this behavior when absent, and must not enable Russian or any
+  other regional policy by default.
 - No shell `eval` contract is required. Static shell exports may be sourced normally.
 - Go module identity: `module luch`. Moving or renaming the repository must not force internal import rewrites for this binary-first project.
 
@@ -280,6 +289,10 @@ other than read-only active-mode inspection.
   and other-VPN routes direct. It uses owned split-default routes for each
   usable public address family and binds Xray outbound sockets to the physical
   interface selected before TUN activation.
+- TUN route capture and Xray traffic routing are separate layers. The current
+  Xray renderer has one selected proxy outbound, so captured public traffic is
+  proxied unless a more-specific host route kept it outside TUN. No configurable
+  Xray direct/proxy split is implemented yet.
 - System resolver configuration is unchanged in the first TUN slice. Public
   resolver traffic follows normal route selection, while a loopback or LAN DNS
   service can remain local/direct; status must not describe this as leak-free
@@ -320,6 +333,20 @@ Building it does not install it or grant capabilities. Installation, group
 membership, capability assignment, upgrade, uninstall, and an owner-host
 network smoke are separate privileged deployment steps.
 
+Repository-owned release and deployment entrypoints are implemented:
+
+```sh
+./scripts/build-release
+sudo ./scripts/install-tun-helper
+./scripts/smoke-tun-host
+sudo ./scripts/uninstall-tun-helper
+```
+
+The build produces one paired clean-revision Linux amd64 artifact set under
+ignored `dist/`. The privileged scripts use only the fixed helper path and do
+not install Xray or change a service manager. Host smoke remains a separate
+explicit route-mutation gate.
+
 Go is the only build tool currently required. Xray is a separate runtime
 dependency. Its discovery is implemented; TUN mode enforces v26.6.22 or newer
 before invoking the capability helper.
@@ -334,6 +361,7 @@ Recommended ignore entries:
 
 ```gitignore
 /luch
+/luch-tun-helper
 /dist/
 /coverage.out
 *.test
@@ -368,10 +396,18 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   configuration and subscription changes still require explicit reload or
   restart for their runtime effect.
 - TUN implementation through helper, external-FD Xray lifecycle, verified
-  stop/crash cleanup, reload/rollback, status, and isolated network-namespace
-  tests is complete. Distribution connectivity matrices, helper installation,
-  and owner-host smoke remain gated; no helper is installed and the owner's
-  host routes have not been changed.
+  stop/crash cleanup, reload/rollback, status, and the controlled Void Linux
+  6.18 x86_64 namespace traffic matrix is complete. The reviewed helper is
+  installed on the owner host and its capability boundary, link lifecycle, and
+  cleanup were verified. The first end-to-end host traffic smoke exposed an
+  outbound/bootstrap loop and was rolled back. Explicit stream binding,
+  post-route HTTPS readiness, and pre-route hostname resolution with a
+  TUN-only Xray DNS pin are implemented in the current release candidate. The
+  final bounded owner-host smoke for that candidate remains pending; no release
+  tag is authorized before it passes.
+- Paired release build, fixed-path helper install/upgrade/uninstall, disposable
+  Stage 6 laboratory, and bounded owner-host smoke scripts are implemented and
+  tested within their documented non-host or preflight scopes.
 - Subscription downloads accept HTTPS only, follow at most five validated redirects with an ephemeral cookie jar, use a 20-second total timeout, and enforce 4 MiB, 5,000-entry, and 2,000-supported-endpoint limits. Refresh is atomic and preserves a stable selection when possible.
 - Generated configurations for RAW/TCP, WebSocket, gRPC, HTTPUpgrade, XHTTP,
   and mKCP were accepted by the earlier Xray 26.3.27 integration gate.
@@ -399,18 +435,20 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 
 - Repository URL for publication; it does not determine the Go module identity.
 - Whether Luch only discovers a system Xray binary or may optionally install/update one later.
-- End-to-end TUN distribution coverage for TCP, UDP, DNS-path, IPv4, IPv6,
-  MTU, and loop-avoidance traffic through a controlled VLESS test server. The
-  external-FD lifecycle baseline is already fixed at Xray v26.6.22 or newer.
+- Wider kernel/distribution TUN rows beyond the passing Void Linux 6.18 x86_64
+  controlled matrix. The external-FD lifecycle baseline is Xray v26.6.22 or
+  newer.
 - Whether a later explicit bandwidth command such as `luch bench` is useful;
   it is intentionally not part of latency-oriented `luch check`.
 - Whether automatic health monitoring or fallback should ever use check
   results; no automatic switching policy is currently approved.
 - Active-TUN checks remain deferred until Stage 6 proves that every probe's
   server connection is bound to the pre-TUN physical path.
-- Exact packaging commands for creating the `luch` group and atomically
-  installing/upgrading/removing the capability helper; host installation needs
-  a separate confirmation.
+- Final bounded owner-host traffic smoke for the current hostname-bootstrap
+  correction and the resulting release decision.
+- Exact public syntax, match semantics, category-asset lifecycle, DNS
+  interaction, and verified TUN domain visibility for future configurable
+  traffic routing. No regional routing default is approved.
 - Whether TUN support expands beyond the initial Linux 5.10+ x86_64 baseline
   after portable code and cross-build checks pass. Normal proxy-mode platform
   support is unchanged.
@@ -431,10 +469,12 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Explicit `luch start --tun` target architecture approved.
 - [x] Separate short-lived `luch-tun-helper` artifact and exact privilege boundary approved.
 - [x] First TUN routing, IP-family, LAN, DNS, fail-open, dependency, and platform policies approved.
-- [ ] TUN implementation stages and isolated verification complete.
+- [x] TUN implementation stages and the current-host controlled namespace
+  verification complete.
 - [x] TUN core implementation, capability boundary, crash lifecycle,
   reload/rollback, truthful status, and disposable namespace gates complete.
-- [ ] Capability helper installation and owner-host smoke separately approved and complete.
+- [x] Capability helper installation and helper lifecycle smoke separately approved and complete.
+- [ ] Corrected end-to-end owner-host TUN traffic smoke succeeds with no residue.
 - [x] MIT license approved.
 - [x] Stable `module luch` identity approved independently from repository hosting.
 - [x] Human configuration format approved.
@@ -446,5 +486,9 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Application workflows separated from CLI presentation through explicit ports.
 - [x] Non-mutating `luch check`, `luch check SOURCE`, and `luch check SOURCE
   NUMBER` implemented with bounded real Xray+HTTPS probes and tested.
+- [x] Future routing direction approved as explicit user configuration with no
+  built-in Russian or other regional default.
+- [ ] Configurable traffic routing separately designed, approved, and implemented.
+- [ ] Release gate passes and the next release tag is published.
 - [x] Approved core redesign implemented and verified; deferred features remain explicitly out of the first repository milestone.
 - [x] README status warning removed after the documented standalone run target was verified.

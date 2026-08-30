@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/domain"
 	"luch/internal/protocol/vless"
 	"luch/internal/storage"
 	"luch/internal/tun"
@@ -88,7 +90,8 @@ func TestTUNManagerRejectsOldXrayBeforeHelperPrepare(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
-		recovery: storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		resolveTUNServer: resolveTestTUNServer,
 	}
 	var response controlResponse
 	err = manager.serve(func(value controlResponse) { response = value })
@@ -97,6 +100,38 @@ func TestTUNManagerRejectsOldXrayBeforeHelperPrepare(t *testing.T) {
 	}
 	if response.OK || !strings.Contains(response.Error, "26.6.22") || !backend.state.Clean() {
 		t.Fatalf("old-Xray readiness=%+v state=%+v", response, backend.state)
+	}
+}
+
+func TestTUNManagerRejectsNameResolutionBeforeHelperPrepare(t *testing.T) {
+	fixture := newBackgroundFixture(t, "private-upstream.example", freePort(t))
+	backend := &fakeTUNBackend{}
+	runtime := xray.NewRuntime(fixture.paths.RuntimeDir, fixture.paths.XrayConfig, nil, nil)
+	manager := &manager{
+		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
+		mode: application.RuntimeModeTUN, tunBackend: backend,
+		resolveTUNServer: func(
+			context.Context, domain.Endpoint, xray.TUNIPFamilies,
+		) (*xray.TUNServerResolution, error) {
+			return nil, errors.New("selected TUN server name lookup failed")
+		},
+	}
+	var response controlResponse
+	err := manager.serve(func(value controlResponse) { response = value })
+	if err == nil || !strings.Contains(err.Error(), "before route activation") || backend.prepareCalls != 0 {
+		t.Fatalf("resolution result=%v prepare_calls=%d", err, backend.prepareCalls)
+	}
+	if response.OK || !strings.Contains(response.Error, "name lookup failed") {
+		t.Fatalf("resolution readiness = %+v", response)
+	}
+	logs, logErr := fixture.log.tail()
+	if logErr != nil {
+		t.Fatal(logErr)
+	}
+	if strings.Contains(err.Error(), "private-upstream.example") ||
+		strings.Contains(response.Error, "private-upstream.example") ||
+		strings.Contains(logs, "private-upstream.example") {
+		t.Fatalf("resolution diagnostic exposed the selected server")
 	}
 }
 
@@ -151,6 +186,9 @@ func TestBackgroundXrayHelper(t *testing.T) {
 		os.Exit(61)
 	}
 	var config struct {
+		DNS struct {
+			Hosts map[string][]string `json:"hosts"`
+		} `json:"dns"`
 		Inbounds []struct {
 			Port     int    `json:"port"`
 			Protocol string `json:"protocol"`
@@ -159,6 +197,11 @@ func TestBackgroundXrayHelper(t *testing.T) {
 			Settings struct {
 				Address string `json:"address"`
 			} `json:"settings"`
+			StreamSettings struct {
+				SocketOptions struct {
+					DomainStrategy string `json:"domainStrategy"`
+				} `json:"sockopt"`
+			} `json:"streamSettings"`
 		} `json:"outbounds"`
 	}
 	if json.Unmarshal(data, &config) != nil || len(config.Inbounds) < 1 || len(config.Inbounds) > 2 || len(config.Outbounds) != 1 {
@@ -170,6 +213,10 @@ func TestBackgroundXrayHelper(t *testing.T) {
 		}
 		if _, err := os.Stat("/proc/self/fd/3"); err != nil {
 			os.Exit(68)
+		}
+		hosts := config.DNS.Hosts["full:"+config.Outbounds[0].Settings.Address]
+		if len(hosts) == 0 || config.Outbounds[0].StreamSettings.SocketOptions.DomainStrategy == "" {
+			os.Exit(69)
 		}
 	}
 	if config.Outbounds[0].Settings.Address == "fail.example" {
@@ -300,6 +347,7 @@ func TestTUNManagerStartsReportsStateAndCleansStop(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
+		resolveTUNServer: resolveTestTUNServer,
 		verifyTUNTraffic: func(_ context.Context, proxyAddress, targetURL string) error {
 			if !backend.state.InterfacePresent || backend.state.IPv4Routes != 2 {
 				return errors.New("traffic verification ran before TUN route activation")
@@ -358,6 +406,7 @@ func TestTUNManagerSendsOneReadinessResponse(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
+		resolveTUNServer: resolveTestTUNServer,
 		verifyTUNTraffic: allowTUNTraffic,
 	}
 	var notifications atomic.Int32
@@ -518,6 +567,7 @@ func TestTUNManagerRestoresPreviousRuntimeAfterTrafficReadinessFailure(t *testin
 	backend := &fakeTUNBackend{}
 	var rejectedPort atomic.Int64
 	var verificationCalls atomic.Int32
+	var resolutionCalls atomic.Int32
 	verifier := func(_ context.Context, proxyAddress, _ string) error {
 		verificationCalls.Add(1)
 		if proxyAddress == fmt.Sprintf("127.0.0.1:%d", rejectedPort.Load()) {
@@ -525,7 +575,13 @@ func TestTUNManagerRestoresPreviousRuntimeAfterTrafficReadinessFailure(t *testin
 		}
 		return nil
 	}
-	_, done := startTUNManagerWithVerifier(t, fixture, backend, verifier)
+	resolver := func(
+		ctx context.Context, endpoint domain.Endpoint, families xray.TUNIPFamilies,
+	) (*xray.TUNServerResolution, error) {
+		resolutionCalls.Add(1)
+		return resolveTestTUNServer(ctx, endpoint, families)
+	}
+	_, done := startTUNManagerWithDependencies(t, fixture, backend, verifier, resolver)
 	t.Cleanup(func() {
 		_, _ = fixture.client.call("stop")
 		select {
@@ -560,6 +616,9 @@ func TestTUNManagerRestoresPreviousRuntimeAfterTrafficReadinessFailure(t *testin
 	if got := verificationCalls.Load(); got != 3 {
 		t.Fatalf("traffic verification calls = %d; want initial, candidate, and restoration", got)
 	}
+	if got := resolutionCalls.Load(); got != 4 {
+		t.Fatalf("server resolution calls = %d; want initial, preflight, candidate, and restoration", got)
+	}
 }
 
 func TestTUNManagerRollsBackInitialTrafficReadinessFailure(t *testing.T) {
@@ -569,7 +628,8 @@ func TestTUNManagerRollsBackInitialTrafficReadinessFailure(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
-		recovery: storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		resolveTUNServer: resolveTestTUNServer,
 		verifyTUNTraffic: func(context.Context, string, string) error {
 			return errors.New("TUN HTTPS readiness failed: network")
 		},
@@ -692,6 +752,7 @@ func TestTUNManagerCleansAfterXraySIGKILL(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
+		resolveTUNServer: resolveTestTUNServer,
 		verifyTUNTraffic: allowTUNTraffic,
 	}
 	ready := make(chan controlResponse, 1)
@@ -878,6 +939,16 @@ func startTUNManagerWithVerifier(
 	backend tunTransactionBackend,
 	verifier func(context.Context, string, string) error,
 ) (controlResponse, <-chan error) {
+	return startTUNManagerWithDependencies(t, fixture, backend, verifier, resolveTestTUNServer)
+}
+
+func startTUNManagerWithDependencies(
+	t *testing.T,
+	fixture *backgroundFixture,
+	backend tunTransactionBackend,
+	verifier func(context.Context, string, string) error,
+	resolver func(context.Context, domain.Endpoint, xray.TUNIPFamilies) (*xray.TUNServerResolution, error),
+) (controlResponse, <-chan error) {
 	t.Helper()
 	ready := make(chan controlResponse, 1)
 	done := make(chan error, 1)
@@ -887,6 +958,7 @@ func startTUNManagerWithVerifier(
 		mode: application.RuntimeModeTUN, tunBackend: backend,
 		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
 		verifyTUNTraffic: verifier,
+		resolveTUNServer: resolver,
 	}
 	go func() { done <- manager.serve(func(response controlResponse) { ready <- response }) }()
 	select {
@@ -903,6 +975,28 @@ func startTUNManagerWithVerifier(
 
 func allowTUNTraffic(context.Context, string, string) error {
 	return nil
+}
+
+func resolveTestTUNServer(
+	_ context.Context,
+	endpoint domain.Endpoint,
+	families xray.TUNIPFamilies,
+) (*xray.TUNServerResolution, error) {
+	host, _, err := net.SplitHostPort(endpoint.Address)
+	if err != nil {
+		return nil, errors.New("test endpoint address is invalid")
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil, nil
+	}
+	addresses := make([]netip.Addr, 0, 2)
+	if families.IPv4 {
+		addresses = append(addresses, netip.MustParseAddr("192.0.2.10"))
+	}
+	if families.IPv6 {
+		addresses = append(addresses, netip.MustParseAddr("2001:db8::10"))
+	}
+	return &xray.TUNServerResolution{Domain: host, Addresses: addresses}, nil
 }
 
 func writeBackgroundHelper(t *testing.T) string {

@@ -197,7 +197,7 @@ while :; do sleep 1; done
 		t.Fatal(err)
 	}
 	defer lease.Close()
-	options := TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"}
+	options := testTUNRenderOptions("eth0")
 	if err := lease.ValidateTUNCandidate(runtimeEndpoint(), 18080, executable, options, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ exit 0
 	defer lease.Close()
 	err = lease.ValidateTUNCandidate(
 		runtimeEndpoint(), 18080, executable,
-		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"}, 0,
+		testTUNRenderOptions("eth0"), 0,
 	)
 	if err == nil || !strings.Contains(err.Error(), minimumTUNXrayVersion) {
 		t.Fatalf("old Xray compatibility error = %v", err)
@@ -370,7 +370,7 @@ while :; do sleep 1; done
 	}
 	session, err := lease.StartTUN(
 		runtimeEndpoint(), 18080, executable,
-		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"}, descriptor,
+		testTUNRenderOptions("eth0"), descriptor,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -415,7 +415,7 @@ func runPdeathManagerHelper(t *testing.T) {
 	}
 	session, err := lease.StartTUN(
 		runtimeEndpoint(), 18080, executable,
-		TUNRenderOptions{InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "eth0"},
+		testTUNRenderOptions("eth0"),
 		descriptor,
 	)
 	if err != nil {

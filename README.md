@@ -29,17 +29,38 @@ luch version
 
 Building `luch-tun-helper` does not install or authorize it. The helper is a separate privileged deployment artifact, not a second command for ordinary use.
 
-### Current TUN installation gate
+For a paired static Linux amd64 candidate with checksums and build metadata:
 
-The repository does not yet provide the reviewed install, upgrade, and uninstall procedure for the helper. The target contract is a protected `/usr/libexec/luch/luch-tun-helper`, owned by `root:luch`, mode `0750`, with exactly `cap_net_admin=ep`; the exact atomic installer and group-management commands are still an open release gate.
-
-Until that installer is implemented and used, a source build is sufficient for normal mode but not for host TUN mode. This failure is expected and occurs before Xray or routing is changed:
-
-```text
-luch: prepare TUN transaction: TUN helper group "luch" is unavailable
+```sh
+./scripts/build-release
 ```
 
-Do not work around the gate by running all of Luch or Xray as root, adding capabilities to either main binary, or copying the helper into place with an unreviewed command sequence.
+The clean release build refuses tracked or untracked workspace changes. Its
+artifacts are written under ignored `dist/tun-release/`.
+
+### TUN helper installation
+
+Install or atomically upgrade the helper from the clean paired build:
+
+```sh
+sudo ./scripts/install-tun-helper
+```
+
+The installer creates or verifies the dedicated `luch` group, authorizes only
+the invoking non-root user, and installs
+`/usr/libexec/luch/luch-tun-helper` as `root:luch`, mode `0750`, with exactly
+`cap_net_admin=ep`. Start a fresh login session if group membership changed.
+
+Remove only the verified fixed helper with:
+
+```sh
+sudo ./scripts/uninstall-tun-helper
+```
+
+The installer and uninstaller refuse active TUN state. They do not install
+Xray, remove the shared group, edit services, or change persistent network
+configuration. Do not work around their checks by running all of Luch or Xray
+as root or granting capabilities to either main binary.
 
 ## Quick start
 
@@ -101,14 +122,22 @@ luch sub remove main
 
 Updating atomically replaces only that subscription and retains the selected endpoint when its stable identity is still present. Updating a subscription does not implicitly reload a running manager; use `luch reload` after the update when needed.
 
-The currently implemented checks are local compatibility checks, not remote latency or bandwidth tests:
+Checks perform real endpoint reachability and latency sampling through isolated
+Xray children and one bounded HTTPS request per endpoint:
 
 ```sh
 luch check
+luch check main
 luch check main 3
 ```
 
-`check` validates the selected or named endpoint, locates Xray, validates the generated configuration, and checks that the configured loopback TCP/UDP port is available. It does not launch a test proxy, contact the VLESS server, update a subscription, or change selection. It requires the main runtime to be stopped because it validates the same owned runtime paths and port.
+With no arguments, `check` tests the selected server. `check SOURCE` tests that
+source with at most four workers, and `check SOURCE NUMBER` tests one displayed
+server without selecting it. A successful row means a proxied HTTPS response
+passed normal TLS verification; the displayed value excludes Xray startup and
+is not ICMP latency or bandwidth. Checks use separate ports and files, do not
+change selection or a running normal manager, and are rejected while TUN mode
+is active.
 
 ## TUN mode
 
@@ -123,6 +152,13 @@ luch stop
 It never activates through plain `luch start`, `luch run`, or a user supervisor merely because the helper exists. A successful TUN start keeps the loopback proxy available and additionally creates `luch0` with verified IPv4 and, when usable, IPv6 split-default routes in the main routing table.
 
 Before any route mutation, Luch validates the Xray version and privilege state, the physical outbound interface, and the exact helper installation. A missing, unsafe, or unauthorized helper causes startup to fail without changing the host network.
+
+For a domain-form VLESS server, Luch resolves the server before route
+activation, keeps the hostname for TLS/REALITY and transport identity, and pins
+the bounded answer only inside the generated TUN Xray configuration. This
+prevents the proxy's bootstrap lookup from entering its own TUN. After route
+activation, TUN start also requires one bounded HTTPS request through the
+retained loopback proxy before it reports success.
 
 While TUN is active, `luch status` reports:
 
@@ -151,6 +187,11 @@ TUN safety boundaries:
 - Status proves Luch's exact main-table routes. More-specific routes, policy routing, local networks, and another VPN can intentionally use different paths.
 - TUN reload preserves TUN mode but can have a short direct-routing window under the fail-open policy.
 
+Luch does not currently implement user traffic-routing rules inside Xray. The
+generated configuration has one selected proxy outbound, so traffic that
+reaches Xray uses that outbound. Configurable direct/proxy/block routing is a
+future feature and will not introduce a regional default.
+
 ## Configuration and files
 
 Configuration is optional. Without it, Luch listens on `127.0.0.1:10808` and discovers `xray` through `PATH`.
@@ -160,11 +201,17 @@ Configuration is optional. Without it, Luch listens on `127.0.0.1:10808` and dis
 ```json
 {
   "port": 10808,
-  "xray_path": "xray"
+  "xray_path": "xray",
+  "check_url": "https://www.gstatic.com/generate_204"
 }
 ```
 
-Only `port` and `xray_path` are accepted. The listen address is fixed to loopback. The port can also be changed with:
+Only `port`, `xray_path`, and optional `check_url` are accepted. `check_url`
+must be an absolute HTTPS URL without user information or a fragment. The
+default is omitted from disk when `config set port` writes the file, which
+preserves downgrade readability for default-only configuration. Remove a
+custom `check_url` before using an older strict binary that does not know that
+key. The listen address is fixed to loopback. The port can also be changed with:
 
 ```sh
 luch config show
@@ -230,7 +277,24 @@ go vet ./...
 go build -trimpath -o ./luch ./cmd/luch
 go build -trimpath -o ./luch-tun-helper ./cmd/luch-tun-helper
 LUCH_XRAY_INTEGRATION=1 go test ./internal/xray -run TestGeneratedConfigsAcceptedByInstalledXray
+./scripts/test-tun-lab
 ```
+
+The Stage 6 laboratory command uses disposable user/network namespaces and
+synthetic VLESS traffic. It does not use owner catalog credentials or change
+host routes. A release candidate additionally requires a clean paired build
+and a separately authorized owner-host smoke:
+
+```sh
+./scripts/build-release
+./scripts/smoke-tun-host
+```
+
+Run the host smoke as the authorized ordinary user, never with sudo. It requires
+Luch to be stopped and temporarily starts TUN, verifies connectivity and
+unprivileged processes, stops it, and requires no interface, split-route, helper,
+or resolver residue. A release tag must not be created from a failed or
+ambiguous smoke.
 
 Never commit real VLESS links, subscription URLs, UUIDs, private keys, generated Xray configs, logs, PID files, recovery records, or subscription caches.
 
