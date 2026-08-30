@@ -1,0 +1,63 @@
+#!/bin/sh
+
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+target_dir=/usr/libexec/luch
+target="$target_dir/luch-tun-helper"
+
+if [ "$#" -ne 0 ]; then
+	printf '%s\n' 'usage: sudo scripts/uninstall-tun-helper' >&2
+	exit 2
+fi
+if [ "$(id -u)" -ne 0 ]; then
+	printf '%s\n' 'uninstall-tun-helper: run this explicit uninstall command through sudo' >&2
+	exit 1
+fi
+for command_name in getent getcap stat ip pgrep rm rmdir awk sed; do
+	if ! command -v "$command_name" >/dev/null 2>&1; then
+		printf 'uninstall-tun-helper: required command is unavailable: %s\n' "$command_name" >&2
+		exit 1
+	fi
+done
+
+if ip link show dev luch0 >/dev/null 2>&1 || pgrep -x luch-tun-helper >/dev/null 2>&1; then
+	printf '%s\n' 'uninstall-tun-helper: refuse uninstall while TUN state or a helper process exists' >&2
+	exit 1
+fi
+for route in '0.0.0.0/1' '128.0.0.0/1'; do
+	if [ -n "$(ip -4 route show "$route")" ]; then
+		printf '%s\n' 'uninstall-tun-helper: refuse uninstall while a split-default route exists' >&2
+		exit 1
+	fi
+done
+for route in '::/1' '8000::/1'; do
+	if [ -n "$(ip -6 route show "$route")" ]; then
+		printf '%s\n' 'uninstall-tun-helper: refuse uninstall while a split-default route exists' >&2
+		exit 1
+	fi
+done
+
+if [ ! -e "$target" ]; then
+	printf '%s\n' 'TUN helper is already absent.'
+	exit 0
+fi
+if [ -L "$target" ] || [ ! -f "$target" ]; then
+	printf '%s\n' 'uninstall-tun-helper: refuse to remove an unsafe target' >&2
+	exit 1
+fi
+group_gid=$(getent group luch | awk -F: 'NR == 1 { print $3 }')
+set -- $(stat -Lc '%u %g %a' "$target")
+capability=$(getcap "$target" | sed -n "s#^$target[[:space:]]*##p")
+if [ -z "$group_gid" ] || [ "$1" -ne 0 ] || [ "$2" -ne "$group_gid" ] ||
+	[ "$3" != 750 ] || [ "$capability" != cap_net_admin=ep ]; then
+	printf '%s\n' 'uninstall-tun-helper: refuse to remove a target outside the approved installation contract' >&2
+	exit 1
+fi
+
+rm -f -- "$target"
+rmdir -- "$target_dir" 2>/dev/null || true
+printf '%s\n' 'Removed the TUN helper. The shared group and user membership were left unchanged.'
+

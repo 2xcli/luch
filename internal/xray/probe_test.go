@@ -54,6 +54,71 @@ func TestRuntimeProbeUsesIsolatedSOCKSAndHTTPS(t *testing.T) {
 	assertProbeCleanup(t, runtime.runtimeDir, marker.pid)
 }
 
+func TestRuntimeVerifyProxyHTTPSUsesExistingSOCKS(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/ready" {
+			t.Fatalf("target path = %q", request.URL.Path)
+		}
+		response.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			connection, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go handleSyntheticSOCKS(connection)
+		}
+	}()
+	defer func() {
+		_ = listener.Close()
+		<-acceptDone
+	}()
+
+	runtime := NewRuntime(t.TempDir(), filepath.Join(t.TempDir(), "xray.json"), nil, nil)
+	runtime.probeTLSConfig = target.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runtime.VerifyProxyHTTPS(ctx, listener.Addr().String(), target.URL+"/ready"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeVerifyProxyHTTPSReturnsOnlySafeFailureCategory(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAddress := listener.Addr().String()
+	accepted := make(chan struct{})
+	go func() {
+		connection, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			_ = connection.Close()
+		}
+		close(accepted)
+	}()
+
+	runtime := NewRuntime(t.TempDir(), filepath.Join(t.TempDir(), "xray.json"), nil, nil)
+	err = runtime.VerifyProxyHTTPS(context.Background(), proxyAddress, "https://secret.example/private")
+	_ = listener.Close()
+	<-accepted
+	if err == nil || err.Error() != "TUN HTTPS readiness failed: network" {
+		t.Fatalf("readiness failure = %v", err)
+	}
+	if strings.Contains(err.Error(), proxyAddress) || strings.Contains(err.Error(), "secret.example") {
+		t.Fatalf("readiness failure leaked target details: %v", err)
+	}
+}
+
 func TestRuntimeProbeClassifiesTLSAndHTTPFailures(t *testing.T) {
 	for _, test := range []struct {
 		name     string

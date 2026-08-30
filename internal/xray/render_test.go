@@ -113,6 +113,8 @@ func TestRenderTUNKeepsLoopbackInboundAndLeavesHostSetupExternal(t *testing.T) {
 		`"name": "luch0"`,
 		`"mtu": 1500`,
 		`"autoOutboundsInterface": "enp14s0"`,
+		`"sockopt": {`,
+		`"interface": "enp14s0"`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("TUN config does not contain %q:\n%s", want, text)
@@ -122,6 +124,19 @@ func TestRenderTUNKeepsLoopbackInboundAndLeavesHostSetupExternal(t *testing.T) {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("TUN config contains host-managed field %q:\n%s", forbidden, text)
 		}
+	}
+}
+
+func TestRenderNormalModeDoesNotBindOutboundInterface(t *testing.T) {
+	data, err := Render(
+		endpoint("vless://"+testUUID+"@example.test:443?security=tls&type=tcp"),
+		10808,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"sockopt"`) || strings.Contains(string(data), `"interface"`) {
+		t.Fatalf("normal config contains a TUN outbound binding:\n%s", data)
 	}
 }
 

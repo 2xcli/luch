@@ -1,0 +1,43 @@
+#!/bin/sh
+
+set -eu
+
+caller_path=${PATH:-}
+PATH=/usr/local/bin:/usr/bin:/bin:$caller_path
+export PATH
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
+
+if [ "$#" -ne 0 ]; then
+	printf '%s\n' 'usage: scripts/test-tun-lab' >&2
+	exit 2
+fi
+for command_name in go xray unshare ip timeout; do
+	if ! command -v "$command_name" >/dev/null 2>&1; then
+		printf 'test-tun-lab: required command is unavailable: %s\n' "$command_name" >&2
+		exit 1
+	fi
+done
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+	printf '%s\n' 'UNSUPPORTED platform: approved Stage 6 target is Linux x86_64' >&2
+	exit 1
+fi
+if ! unshare --user --map-root-user --net true >/dev/null 2>&1; then
+	printf '%s\n' 'UNSUPPORTED user-network-namespace: enable unprivileged user namespaces or use a disposable privileged CI host' >&2
+	exit 1
+fi
+
+cd "$repo_dir"
+printf '%s\n' 'Stage 6: paired development build'
+./scripts/build-release --allow-dirty
+
+printf '%s\n' 'Stage 6: disposable namespace lifecycle, crash, reload, and traffic matrix'
+timeout 180 unshare --user --map-root-user --net sh -eu -c '
+	ip link set lo up
+	LUCH_TUN_NAMESPACE=1 go test -v ./internal/tunhelper -run "TestNamespace(TUNLifecycle|RouteOwnershipRoundTrip)$" -count=1 -timeout=30s
+	LUCH_TUN_CRASH_NAMESPACE=1 LUCH_TUN_MANAGER_NAMESPACE=1 LUCH_REAL_XRAY_NAMESPACE=1 go test -v ./internal/background -run "TestNamespace(ManagerSIGKILLRemovesRealTUNState|TUNReloadAndRollbackRealState|RealXrayTUNLifecycle)$" -count=1 -timeout=60s
+	LUCH_TUN_TRAFFIC_NAMESPACE=1 go test -v ./internal/background -run "TestNamespaceTUNTrafficMatrix$" -count=1 -timeout=90s
+'
+
+printf '%s\n' 'Stage 6 matrix: PASS'

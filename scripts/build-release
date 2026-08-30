@@ -1,0 +1,143 @@
+#!/bin/sh
+
+set -eu
+
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
+release_parent="$repo_dir/dist"
+release_dir="$release_parent/tun-release"
+allow_dirty=false
+
+usage() {
+	printf '%s\n' 'usage: scripts/build-release [--allow-dirty]'
+}
+
+if [ "$#" -gt 1 ]; then
+	usage >&2
+	exit 2
+fi
+if [ "$#" -eq 1 ]; then
+	if [ "$1" != "--allow-dirty" ]; then
+		usage >&2
+		exit 2
+	fi
+	allow_dirty=true
+fi
+
+for command_name in git go sha256sum mktemp mv rm mkdir awk; do
+	if ! command -v "$command_name" >/dev/null 2>&1; then
+		printf 'build-release: required command is unavailable: %s\n' "$command_name" >&2
+		exit 1
+	fi
+done
+
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+	printf '%s\n' 'build-release: the approved TUN release target is Linux x86_64' >&2
+	exit 1
+fi
+
+cd "$repo_dir"
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+	printf '%s\n' 'build-release: repository metadata is unavailable' >&2
+	exit 1
+fi
+
+tracked_dirty=false
+if ! git diff --quiet -- || ! git diff --cached --quiet --; then
+	tracked_dirty=true
+fi
+dirty=$tracked_dirty
+if [ -n "$(git ls-files --others --exclude-standard)" ]; then
+	dirty=true
+fi
+if [ "$dirty" = true ] && [ "$allow_dirty" != true ]; then
+	printf '%s\n' 'build-release: tracked or untracked workspace changes exist; commit them or use --allow-dirty for a non-installable development build' >&2
+	exit 1
+fi
+
+revision=$(git rev-parse HEAD)
+version=$(git describe --tags --always)
+if [ "$dirty" = true ]; then
+	version="$version-dirty"
+fi
+
+mkdir -p "$release_parent"
+temporary_dir=$(mktemp -d "$release_parent/.tun-release.XXXXXX")
+backup_dir=""
+installed=false
+
+cleanup() {
+	status=$?
+	trap - 0 1 2 15
+	if [ -d "$temporary_dir" ]; then
+		rm -rf -- "$temporary_dir"
+	fi
+	if [ "$installed" != true ] && [ -n "$backup_dir" ] && [ -d "$backup_dir" ] && [ ! -e "$release_dir" ]; then
+		mv -- "$backup_dir" "$release_dir"
+	fi
+	exit "$status"
+}
+trap cleanup 0 1 2 15
+
+build_flags="-trimpath -buildvcs=true"
+link_flags="-s -w -X main.version=$version"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $build_flags -ldflags "$link_flags" -o "$temporary_dir/luch" ./cmd/luch
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $build_flags -ldflags '-s -w' -o "$temporary_dir/luch-tun-helper" ./cmd/luch-tun-helper
+
+for binary in luch luch-tun-helper; do
+	metadata="$temporary_dir/$binary.go-version"
+	go version -m "$temporary_dir/$binary" >"$metadata"
+	if ! awk -v expected="luch/cmd/$binary" '$1 == "path" && $2 == expected { found = 1 } END { exit !found }' "$metadata"; then
+		printf 'build-release: unexpected Go package metadata for %s\n' "$binary" >&2
+		exit 1
+	fi
+	if ! awk -v expected="$revision" '$1 == "build" && $2 == "vcs.revision=" expected { found = 1 } END { exit !found }' "$metadata"; then
+		printf 'build-release: revision metadata mismatch for %s\n' "$binary" >&2
+		exit 1
+	fi
+	dirty_value=false
+	if awk '$1 == "build" && $2 == "vcs.modified=true" { found = 1 } END { exit !found }' "$metadata"; then
+		dirty_value=true
+	fi
+	if [ "$dirty_value" != "$tracked_dirty" ]; then
+		printf 'build-release: dirty metadata mismatch for %s\n' "$binary" >&2
+		exit 1
+	fi
+done
+
+(
+	cd "$temporary_dir"
+	sha256sum luch luch-tun-helper >SHA256SUMS
+)
+{
+	printf 'schema=1\n'
+	printf 'version=%s\n' "$version"
+	printf 'revision=%s\n' "$revision"
+	printf 'dirty=%s\n' "$dirty"
+	printf 'goos=linux\n'
+	printf 'goarch=amd64\n'
+} >"$temporary_dir/BUILDINFO"
+chmod 0755 "$temporary_dir/luch" "$temporary_dir/luch-tun-helper"
+chmod 0644 "$temporary_dir/BUILDINFO" "$temporary_dir/SHA256SUMS" "$temporary_dir"/*.go-version
+
+if [ -e "$release_dir" ]; then
+	backup_dir="$release_parent/.tun-release.previous.$$"
+	if [ -e "$backup_dir" ]; then
+		printf '%s\n' 'build-release: stale release backup path exists' >&2
+		exit 1
+	fi
+	mv -- "$release_dir" "$backup_dir"
+fi
+mv -- "$temporary_dir" "$release_dir"
+installed=true
+if [ -n "$backup_dir" ] && [ -d "$backup_dir" ]; then
+	rm -rf -- "$backup_dir"
+fi
+
+printf 'Release artifacts: %s\n' "$release_dir"
+printf 'Version: %s\n' "$version"
+printf 'Revision: %s\n' "$revision"
+printf 'Installable: %s\n' "$(if [ "$dirty" = true ]; then printf no; else printf yes; fi)"

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -26,15 +27,16 @@ const (
 )
 
 type manager struct {
-	service    *application.Service
-	runtime    *xray.Runtime
-	paths      storage.Paths
-	log        *logFile
-	output     io.Writer
-	foreground bool
-	mode       application.RuntimeMode
-	tunBackend tunTransactionBackend
-	recovery   tunRecoveryRecorder
+	service          *application.Service
+	runtime          *xray.Runtime
+	paths            storage.Paths
+	log              *logFile
+	output           io.Writer
+	foreground       bool
+	mode             application.RuntimeMode
+	tunBackend       tunTransactionBackend
+	recovery         tunRecoveryRecorder
+	verifyTUNTraffic func(context.Context, string, string) error
 }
 
 type acceptResult struct {
@@ -374,7 +376,30 @@ func (m *manager) startTUNTarget(
 			return waitProxyReady(ctx, session, target.Settings.Port, signals)
 		},
 	)
-	return transaction, session, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if m.verifyTUNTraffic == nil {
+		err = errors.New("TUN traffic verifier is unavailable")
+	} else {
+		proxyAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(target.Settings.Port))
+		err = m.verifyTUNTraffic(ctx, proxyAddress, target.Settings.CheckURL)
+	}
+	if err == nil {
+		_ = m.log.event("tun_traffic_ready")
+		return transaction, session, nil
+	}
+	cleanupCtx, cancelCleanup := operationContext("stop", application.RuntimeModeTUN)
+	cleanupErr := transaction.Stop(cleanupCtx, proxyStopTimeout)
+	cancelCleanup()
+	readinessErr := fmt.Errorf("verify active TUN traffic: %w", err)
+	if cleanupErr != nil {
+		return nil, nil, errors.Join(
+			readinessErr,
+			fmt.Errorf("rollback failed TUN traffic readiness: %w", cleanupErr),
+		)
+	}
+	return nil, nil, readinessErr
 }
 
 func (m *manager) validateTUNPlan(

@@ -243,8 +243,9 @@ func (c *Controller) newManager(runtime *xray.Runtime, foreground bool, mode app
 	return &manager{
 		service: c.service, runtime: runtime, paths: c.paths,
 		log: c.log(), output: c.out, foreground: foreground, mode: mode,
-		tunBackend: tun.NewBackend(tun.NewClient()),
-		recovery:   storageTUNRecovery{store: storage.NewTUNRecoveryStore(c.paths.TUNRecoveryFile)},
+		tunBackend:       tun.NewBackend(tun.NewClient()),
+		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(c.paths.TUNRecoveryFile)},
+		verifyTUNTraffic: runtime.VerifyProxyHTTPS,
 	}
 }
 

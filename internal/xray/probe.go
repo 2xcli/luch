@@ -43,6 +43,47 @@ func (r *Runtime) AcquireCheckGuard() (application.CheckGuard, error) {
 	return runtimeguard.AcquireCheck(r.runtimeDir)
 }
 
+// VerifyProxyHTTPS performs the same bounded HTTPS verification as an endpoint
+// probe, but through an already-running owner-local SOCKS proxy. TUN startup
+// uses it only after route activation and before publishing readiness.
+func (r *Runtime) VerifyProxyHTTPS(ctx context.Context, proxyAddress, rawTarget string) error {
+	if r == nil {
+		return errors.New("TUN HTTPS readiness verifier is unavailable")
+	}
+	host, rawPort, err := net.SplitHostPort(proxyAddress)
+	if err != nil || host != loopbackAddress {
+		return errors.New("TUN HTTPS readiness proxy must use the IPv4 loopback address")
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("TUN HTTPS readiness proxy port is invalid")
+	}
+	target, err := parseProbeURL(rawTarget)
+	if err != nil {
+		return errors.New("TUN HTTPS readiness target is invalid")
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, probeOperationTimeout)
+	defer cancel()
+	if _, err := r.probeHTTPS(verifyCtx, proxyAddress, target); err != nil {
+		return fmt.Errorf("TUN HTTPS readiness failed: %s", safeProbeFailure(err))
+	}
+	return nil
+}
+
+func safeProbeFailure(err error) application.ProbeFailure {
+	var probeError *application.ProbeError
+	if errors.As(err, &probeError) && probeError.Failure != "" {
+		return probeError.Failure
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return application.ProbeFailureTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return application.ProbeFailureCanceled
+	}
+	return application.ProbeFailureNetwork
+}
+
 // Probe starts one isolated Xray instance, performs a real HTTPS request
 // through its loopback SOCKS inbound, and removes every owned resource before
 // returning. It deliberately does not acquire or modify the main runtime lease.

@@ -2,6 +2,7 @@ package background
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -292,9 +293,26 @@ func TestTUNManagerStartsReportsStateAndCleansStop(t *testing.T) {
 	fixture := newBackgroundFixture(t, "one.example", freePort(t))
 	backend := &fakeTUNBackend{}
 	runtime := xray.NewRuntime(fixture.paths.RuntimeDir, fixture.paths.XrayConfig, nil, nil)
+	settings, err := fixture.settings.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
+		verifyTUNTraffic: func(_ context.Context, proxyAddress, targetURL string) error {
+			if !backend.state.InterfacePresent || backend.state.IPv4Routes != 2 {
+				return errors.New("traffic verification ran before TUN route activation")
+			}
+			if proxyAddress != fmt.Sprintf("127.0.0.1:%d", settings.Port) {
+				return fmt.Errorf("traffic verification proxy = %q", proxyAddress)
+			}
+			if targetURL != storage.DefaultCheckURL {
+				return fmt.Errorf("traffic verification target = %q", targetURL)
+			}
+			backend.calls = append(backend.calls, "verify-traffic")
+			return nil
+		},
 	}
 	ready := make(chan controlResponse, 1)
 	done := make(chan error, 1)
@@ -323,10 +341,13 @@ func TestTUNManagerStartsReportsStateAndCleansStop(t *testing.T) {
 		t.Fatalf("TUN backend state after stop = %+v", backend.state)
 	}
 	joinedCalls := "," + strings.Join(backend.calls, ",") + ","
-	for _, call := range []string{"preflight", "prepare", "activate", "inspect", "cleanup"} {
+	for _, call := range []string{"preflight", "prepare", "activate", "inspect", "verify-traffic", "cleanup"} {
 		if !strings.Contains(joinedCalls, ","+call+",") {
 			t.Fatalf("TUN lifecycle calls = %v; missing %q", backend.calls, call)
 		}
+	}
+	if strings.Index(joinedCalls, ",verify-traffic,") < strings.Index(joinedCalls, ",inspect,") {
+		t.Fatalf("traffic verification ran before route inspection: %v", backend.calls)
 	}
 }
 
@@ -337,6 +358,7 @@ func TestTUNManagerSendsOneReadinessResponse(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
+		verifyTUNTraffic: allowTUNTraffic,
 	}
 	var notifications atomic.Int32
 	ready := make(chan struct{}, 1)
@@ -490,6 +512,88 @@ func TestTUNManagerRestoresPreviousRuntimeAfterCandidateFailure(t *testing.T) {
 	}
 }
 
+func TestTUNManagerRestoresPreviousRuntimeAfterTrafficReadinessFailure(t *testing.T) {
+	port := freePort(t)
+	fixture := newBackgroundFixture(t, "one.example", port)
+	backend := &fakeTUNBackend{}
+	var rejectedPort atomic.Int64
+	var verificationCalls atomic.Int32
+	verifier := func(_ context.Context, proxyAddress, _ string) error {
+		verificationCalls.Add(1)
+		if proxyAddress == fmt.Sprintf("127.0.0.1:%d", rejectedPort.Load()) {
+			return errors.New("TUN HTTPS readiness failed: network")
+		}
+		return nil
+	}
+	_, done := startTUNManagerWithVerifier(t, fixture, backend, verifier)
+	t.Cleanup(func() {
+		_, _ = fixture.client.call("stop")
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+	})
+	if _, err := fixture.service.AddManual("two", testLink("two.example", "two")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.Use("manual", 2); err != nil {
+		t.Fatal(err)
+	}
+	newPort := freePort(t)
+	rejectedPort.Store(int64(newPort))
+	if err := fixture.settings.SetPort(newPort); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.client.call("reload"); err == nil ||
+		!strings.Contains(err.Error(), "previous TUN runtime restored") ||
+		!strings.Contains(err.Error(), "TUN HTTPS readiness failed: network") {
+		t.Fatalf("TUN traffic-readiness reload error = %v", err)
+	}
+	response, err := fixture.client.call("status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Active == nil || response.Active.Server != "one" || response.Active.Port != port ||
+		response.Active.Health != application.RuntimeHealthReady {
+		t.Fatalf("active TUN after traffic-readiness rollback = %+v", response.Active)
+	}
+	if got := verificationCalls.Load(); got != 3 {
+		t.Fatalf("traffic verification calls = %d; want initial, candidate, and restoration", got)
+	}
+}
+
+func TestTUNManagerRollsBackInitialTrafficReadinessFailure(t *testing.T) {
+	fixture := newBackgroundFixture(t, "one.example", freePort(t))
+	backend := &fakeTUNBackend{}
+	runtime := xray.NewRuntime(fixture.paths.RuntimeDir, fixture.paths.XrayConfig, nil, nil)
+	manager := &manager{
+		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
+		mode: application.RuntimeModeTUN, tunBackend: backend,
+		recovery: storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		verifyTUNTraffic: func(context.Context, string, string) error {
+			return errors.New("TUN HTTPS readiness failed: network")
+		},
+	}
+	var response controlResponse
+	err := manager.serve(func(value controlResponse) { response = value })
+	if err == nil || !strings.Contains(err.Error(), "verify active TUN traffic") ||
+		!strings.Contains(err.Error(), "TUN HTTPS readiness failed: network") {
+		t.Fatalf("TUN initial readiness error = %v", err)
+	}
+	if response.OK || !strings.Contains(response.Error, "TUN HTTPS readiness failed: network") {
+		t.Fatalf("TUN initial readiness response = %+v", response)
+	}
+	if !backend.state.Clean() {
+		t.Fatalf("TUN backend state after readiness rollback = %+v", backend.state)
+	}
+	if _, statErr := os.Lstat(fixture.paths.TUNRecoveryFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("TUN recovery record remained after readiness rollback: %v", statErr)
+	}
+	if _, statErr := os.Lstat(fixture.paths.ControlSocket); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("control socket remained after readiness rollback: %v", statErr)
+	}
+}
+
 func TestTUNManagerTerminatesAfterCandidateAndRollbackFailure(t *testing.T) {
 	fixture := newBackgroundFixture(t, "one.example", freePort(t))
 	backend := &fakeTUNBackend{}
@@ -588,6 +692,7 @@ func TestTUNManagerCleansAfterXraySIGKILL(t *testing.T) {
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
+		verifyTUNTraffic: allowTUNTraffic,
 	}
 	ready := make(chan controlResponse, 1)
 	done := make(chan error, 1)
@@ -764,6 +869,15 @@ func startTUNManager(
 	fixture *backgroundFixture,
 	backend tunTransactionBackend,
 ) (controlResponse, <-chan error) {
+	return startTUNManagerWithVerifier(t, fixture, backend, allowTUNTraffic)
+}
+
+func startTUNManagerWithVerifier(
+	t *testing.T,
+	fixture *backgroundFixture,
+	backend tunTransactionBackend,
+	verifier func(context.Context, string, string) error,
+) (controlResponse, <-chan error) {
 	t.Helper()
 	ready := make(chan controlResponse, 1)
 	done := make(chan error, 1)
@@ -771,7 +885,8 @@ func startTUNManager(
 	manager := &manager{
 		service: fixture.service, runtime: runtime, paths: fixture.paths, log: fixture.log,
 		mode: application.RuntimeModeTUN, tunBackend: backend,
-		recovery: storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(fixture.paths.TUNRecoveryFile)},
+		verifyTUNTraffic: verifier,
 	}
 	go func() { done <- manager.serve(func(response controlResponse) { ready <- response }) }()
 	select {
@@ -784,6 +899,10 @@ func startTUNManager(
 		t.Fatal("TUN manager readiness timed out")
 		return controlResponse{}, done
 	}
+}
+
+func allowTUNTraffic(context.Context, string, string) error {
+	return nil
 }
 
 func writeBackgroundHelper(t *testing.T) string {

@@ -66,6 +66,7 @@ type vlessOutboundSettings struct {
 type streamSettings struct {
 	Network             string             `json:"network"`
 	Security            string             `json:"security"`
+	SocketOptions       *socketOptions     `json:"sockopt,omitempty"`
 	TLSSettings         *tlsSettings       `json:"tlsSettings,omitempty"`
 	RealitySettings     *realitySettings   `json:"realitySettings,omitempty"`
 	KCPSettings         *kcpSettings       `json:"kcpSettings,omitempty"`
@@ -73,6 +74,10 @@ type streamSettings struct {
 	WSSettings          *webSocketSettings `json:"wsSettings,omitempty"`
 	HTTPUpgradeSettings *httpSettings      `json:"httpupgradeSettings,omitempty"`
 	XHTTPSettings       *xhttpSettings     `json:"xhttpSettings,omitempty"`
+}
+
+type socketOptions struct {
+	Interface string `json:"interface"`
 }
 
 type tlsSettings struct {
@@ -148,6 +153,9 @@ func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOption
 	stream, err := renderStream(config)
 	if err != nil {
 		return nil, err
+	}
+	if tunOptions != nil {
+		stream.SocketOptions = &socketOptions{Interface: tunOptions.PhysicalInterface}
 	}
 
 	inbounds := []inbound{{

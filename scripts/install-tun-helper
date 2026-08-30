@@ -1,0 +1,249 @@
+#!/bin/sh
+
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
+release_dir="$repo_dir/dist/tun-release"
+artifact="$release_dir/luch-tun-helper"
+target_dir=/usr/libexec/luch
+target="$target_dir/luch-tun-helper"
+group_name=luch
+target_user=""
+
+usage() {
+	printf '%s\n' 'usage: sudo scripts/install-tun-helper [--user LOGIN]'
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--user)
+			if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+				usage >&2
+				exit 2
+			fi
+			target_user=$2
+			shift 2
+			;;
+		*)
+			usage >&2
+			exit 2
+			;;
+	esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+	printf '%s\n' 'install-tun-helper: run this explicit installation command through sudo' >&2
+	exit 1
+fi
+if [ -z "$target_user" ]; then
+	target_user=${SUDO_USER:-}
+fi
+if [ -z "$target_user" ] || [ "$target_user" = root ]; then
+	printf '%s\n' 'install-tun-helper: an explicit non-root --user is required outside sudo' >&2
+	exit 1
+fi
+
+for command_name in getent groupadd usermod install setcap getcap stat sha256sum go ip pgrep mktemp mv ln rm id awk grep sed wc; do
+	if ! command -v "$command_name" >/dev/null 2>&1; then
+		printf 'install-tun-helper: required command is unavailable: %s\n' "$command_name" >&2
+		exit 1
+	fi
+done
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+	printf '%s\n' 'install-tun-helper: the approved TUN target is Linux x86_64' >&2
+	exit 1
+fi
+if ! id "$target_user" >/dev/null 2>&1 || [ "$(id -u "$target_user")" -eq 0 ]; then
+	printf 'install-tun-helper: authorized user is invalid: %s\n' "$target_user" >&2
+	exit 1
+fi
+
+if [ ! -f "$artifact" ] || [ -L "$artifact" ] || [ ! -x "$artifact" ]; then
+	printf 'install-tun-helper: paired helper artifact is missing or unsafe: %s\n' "$artifact" >&2
+	exit 1
+fi
+if [ ! -f "$release_dir/BUILDINFO" ] || [ -L "$release_dir/BUILDINFO" ] ||
+	[ ! -f "$release_dir/SHA256SUMS" ] || [ -L "$release_dir/SHA256SUMS" ]; then
+	printf '%s\n' 'install-tun-helper: paired release metadata is missing or unsafe' >&2
+	exit 1
+fi
+if ! grep -qx 'schema=1' "$release_dir/BUILDINFO" ||
+	! grep -qx 'dirty=false' "$release_dir/BUILDINFO" ||
+	! grep -qx 'goos=linux' "$release_dir/BUILDINFO" ||
+	! grep -qx 'goarch=amd64' "$release_dir/BUILDINFO"; then
+	printf '%s\n' 'install-tun-helper: release metadata is unsupported or not installable' >&2
+	exit 1
+fi
+if [ "$(grep -c '^revision=' "$release_dir/BUILDINFO")" -ne 1 ]; then
+	printf '%s\n' 'install-tun-helper: release revision metadata is invalid' >&2
+	exit 1
+fi
+if [ "$(wc -l <"$release_dir/BUILDINFO")" -ne 6 ] ||
+	[ "$(wc -l <"$release_dir/SHA256SUMS")" -ne 2 ] ||
+	! awk 'NF == 2 && ($2 == "luch" || $2 == "luch-tun-helper") { seen[$2]++ } END { exit !(seen["luch"] == 1 && seen["luch-tun-helper"] == 1) }' "$release_dir/SHA256SUMS"; then
+	printf '%s\n' 'install-tun-helper: paired release manifest is invalid' >&2
+	exit 1
+fi
+revision=$(sed -n 's/^revision=//p' "$release_dir/BUILDINFO")
+if ! printf '%s\n' "$revision" | grep -Eq '^[0-9a-f]{40}$'; then
+	printf '%s\n' 'install-tun-helper: release revision is invalid' >&2
+	exit 1
+fi
+(
+	cd "$release_dir"
+	sha256sum -c SHA256SUMS
+) >/dev/null
+helper_metadata=$(go version -m "$artifact")
+if ! printf '%s\n' "$helper_metadata" | grep -Fqx 'path	luch/cmd/luch-tun-helper' ||
+	! printf '%s\n' "$helper_metadata" | grep -Fqx "build	vcs.revision=$revision" ||
+	printf '%s\n' "$helper_metadata" | grep -Fqx 'build	vcs.modified=true'; then
+	printf '%s\n' 'install-tun-helper: helper build metadata does not match the clean paired release' >&2
+	exit 1
+fi
+
+has_tun_state() {
+	if ip link show dev luch0 >/dev/null 2>&1; then
+		return 0
+	fi
+	for route in '0.0.0.0/1' '128.0.0.0/1'; do
+		if [ -n "$(ip -4 route show "$route")" ]; then
+			return 0
+		fi
+	done
+	for route in '::/1' '8000::/1'; do
+		if [ -n "$(ip -6 route show "$route")" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+if has_tun_state || pgrep -x luch-tun-helper >/dev/null 2>&1; then
+	printf '%s\n' 'install-tun-helper: refuse installation while TUN state or a helper process exists' >&2
+	exit 1
+fi
+
+if ! getent group "$group_name" >/dev/null 2>&1; then
+	groupadd --system "$group_name"
+fi
+group_gid=$(getent group "$group_name" | awk -F: 'NR == 1 { print $3 }')
+if ! printf '%s\n' "$group_gid" | grep -Eq '^[0-9]+$'; then
+	printf '%s\n' 'install-tun-helper: dedicated group has invalid metadata' >&2
+	exit 1
+fi
+
+verify_parent() {
+	path=$1
+	if [ -L "$path" ] || [ ! -d "$path" ]; then
+		printf 'install-tun-helper: unsafe parent path: %s\n' "$path" >&2
+		return 1
+	fi
+	set -- $(stat -Lc '%u %a' "$path")
+	if [ "$1" -ne 0 ] || [ $((0$2 & 0022)) -ne 0 ]; then
+		printf 'install-tun-helper: parent must be root-owned and not group/world writable: %s\n' "$path" >&2
+		return 1
+	fi
+}
+
+verify_parent /
+verify_parent /usr
+if [ ! -e /usr/libexec ]; then
+	install -d -o root -g root -m 0755 /usr/libexec
+fi
+verify_parent /usr/libexec
+if [ ! -e "$target_dir" ]; then
+	install -d -o root -g root -m 0755 "$target_dir"
+fi
+verify_parent "$target_dir"
+
+verify_helper() {
+	path=$1
+	if [ -L "$path" ] || [ ! -f "$path" ]; then
+		return 1
+	fi
+	set -- $(stat -Lc '%u %g %a' "$path")
+	if [ "$1" -ne 0 ] || [ "$2" -ne "$group_gid" ] || [ "$3" != 750 ]; then
+		return 1
+	fi
+	capability=$(getcap "$path" | sed -n "s#^$path[[:space:]]*##p")
+	[ "$capability" = cap_net_admin=ep ]
+}
+
+if [ -e "$target" ] && ! verify_helper "$target"; then
+	printf '%s\n' 'install-tun-helper: refuse to replace an unsafe existing helper' >&2
+	exit 1
+fi
+
+stage=$(mktemp "$target_dir/.luch-tun-helper.stage.XXXXXX")
+backup=""
+replaced=false
+committed=false
+
+rollback() {
+	status=$?
+	trap - 0 1 2 15
+	if [ "$committed" != true ]; then
+		if [ "$replaced" = true ]; then
+			if [ -n "$backup" ] && [ -f "$backup" ]; then
+				mv -f -- "$backup" "$target"
+			else
+				rm -f -- "$target"
+			fi
+		fi
+	fi
+	if [ -n "$stage" ] && [ -e "$stage" ]; then
+		rm -f -- "$stage"
+	fi
+	if [ -n "$backup" ] && [ -e "$backup" ]; then
+		rm -f -- "$backup"
+	fi
+	exit "$status"
+}
+trap rollback 0 1 2 15
+
+install -o root -g "$group_name" -m 0750 "$artifact" "$stage"
+setcap cap_net_admin=ep "$stage"
+verify_helper "$stage"
+
+if [ -e "$target" ]; then
+	backup="$target_dir/.luch-tun-helper.rollback.$$"
+	if [ -e "$backup" ]; then
+		printf '%s\n' 'install-tun-helper: stale rollback path exists' >&2
+		exit 1
+	fi
+	ln -- "$target" "$backup"
+fi
+mv -f -- "$stage" "$target"
+stage=""
+replaced=true
+verify_helper "$target"
+
+membership_changed=false
+if ! id -G "$target_user" | tr ' ' '\n' | grep -qx "$group_gid"; then
+	usermod -a -G "$group_name" "$target_user"
+	membership_changed=true
+fi
+if ! id -G "$target_user" | tr ' ' '\n' | grep -qx "$group_gid"; then
+	printf '%s\n' 'install-tun-helper: group membership update did not persist' >&2
+	exit 1
+fi
+
+committed=true
+if [ -n "$backup" ] && [ -e "$backup" ]; then
+	rm -f -- "$backup"
+fi
+
+printf 'Installed TUN helper: %s\n' "$target"
+printf 'Authorized user: %s\n' "$target_user"
+printf 'Capability: cap_net_admin=ep\n'
+printf 'Revision: %s\n' "$revision"
+if [ "$membership_changed" = true ]; then
+	printf '%s\n' 'A new login session is required before TUN mode is available.'
+else
+	printf '%s\n' 'If the current terminal predates group membership, start a new login session.'
+fi

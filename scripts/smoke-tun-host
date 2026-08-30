@@ -1,0 +1,209 @@
+#!/bin/sh
+
+set -eu
+
+caller_path=${PATH:-}
+PATH=/usr/local/bin:/usr/bin:/bin:$caller_path
+export PATH
+umask 077
+
+target=/usr/libexec/luch/luch-tun-helper
+group_name=luch
+check_url=https://www.gstatic.com/generate_204
+started=false
+start_attempted=false
+temporary_dir=""
+luch_bin=""
+
+if [ "$#" -ne 0 ]; then
+	printf '%s\n' 'usage: scripts/smoke-tun-host' >&2
+	exit 2
+fi
+if [ "$(id -u)" -eq 0 ]; then
+	printf '%s\n' 'smoke-tun-host: run as the authorized ordinary user, not root' >&2
+	exit 1
+fi
+for command_name in curl timeout ip getent getcap stat pgrep sha256sum mktemp go awk grep sed; do
+	if ! command -v "$command_name" >/dev/null 2>&1; then
+		printf 'smoke-tun-host: required command is unavailable: %s\n' "$command_name" >&2
+		exit 1
+	fi
+done
+
+cleanup() {
+	status=$?
+	trap - 0 1 2 15
+	if [ "$started" = true ]; then
+		if ! timeout 75 "$luch_bin" stop >/dev/null 2>&1; then
+			printf '%s\n' 'smoke-tun-host: automatic stop failed; run luch status and inspect exact TUN residue' >&2
+			status=1
+		fi
+	elif [ "$start_attempted" = true ]; then
+		printf '%s\n' 'smoke-tun-host: start did not return success, so the script will not stop a runtime it cannot prove it owns; inspect luch status' >&2
+		status=1
+	fi
+	if [ -n "$temporary_dir" ] && [ -d "$temporary_dir" ]; then
+		rm -rf -- "$temporary_dir"
+	fi
+	exit "$status"
+}
+trap cleanup 0 1 2 15
+
+group_gid=$(getent group "$group_name" | awk -F: 'NR == 1 { print $3 }')
+if [ -z "$group_gid" ] || ! id -G | tr ' ' '\n' | grep -qx "$group_gid"; then
+	printf '%s\n' 'smoke-tun-host: this login session does not contain the luch group; start a fresh login session first' >&2
+	exit 1
+fi
+if [ -L "$target" ] || [ ! -f "$target" ]; then
+	printf '%s\n' 'smoke-tun-host: the fixed TUN helper is not installed safely' >&2
+	exit 1
+fi
+set -- $(stat -Lc '%u %g %a' "$target")
+capability=$(getcap "$target" | sed -n "s#^$target[[:space:]]*##p")
+if [ "$1" -ne 0 ] || [ "$2" -ne "$group_gid" ] || [ "$3" != 750 ] ||
+	[ "$capability" != cap_net_admin=ep ]; then
+	printf '%s\n' 'smoke-tun-host: helper ownership, mode, or capability is invalid' >&2
+	exit 1
+fi
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
+build_info="$repo_dir/dist/tun-release/BUILDINFO"
+luch_bin="$repo_dir/dist/tun-release/luch"
+if [ ! -f "$build_info" ] || [ "$(grep -c '^revision=' "$build_info")" -ne 1 ] ||
+	! grep -qx 'dirty=false' "$build_info" || [ ! -x "$luch_bin" ] || [ -L "$luch_bin" ]; then
+	printf '%s\n' 'smoke-tun-host: clean paired release metadata is required' >&2
+	exit 1
+fi
+release_revision=$(sed -n 's/^revision=//p' "$build_info")
+luch_metadata=$(go version -m "$luch_bin")
+helper_metadata=$(go version -m "$target")
+if ! printf '%s\n' "$luch_metadata" | awk -v expected="$release_revision" '$1 == "build" && $2 == "vcs.revision=" expected { found = 1 } END { exit !found }' ||
+	printf '%s\n' "$luch_metadata" | grep -Fqx 'build	vcs.modified=true' ||
+	! printf '%s\n' "$helper_metadata" | awk '$1 == "path" && $2 == "luch/cmd/luch-tun-helper" { found = 1 } END { exit !found }'; then
+	printf '%s\n' 'smoke-tun-host: release Luch metadata or installed helper package identity is invalid' >&2
+	exit 1
+fi
+
+status_before=$("$luch_bin" status)
+if ! printf '%s\n' "$status_before" | grep -qx 'Luch: stopped'; then
+	printf '%s\n' 'smoke-tun-host: Luch must be stopped before the bounded smoke; the script will not stop or restore an existing runtime' >&2
+	exit 1
+fi
+if pgrep -u "$(id -u)" -x luch >/dev/null 2>&1 || pgrep -u "$(id -u)" -x xray >/dev/null 2>&1; then
+	printf '%s\n' 'smoke-tun-host: an existing Luch or Xray process makes the baseline ambiguous' >&2
+	exit 1
+fi
+if ip link show dev luch0 >/dev/null 2>&1; then
+	printf '%s\n' 'smoke-tun-host: pre-existing luch0 makes the baseline unsafe' >&2
+	exit 1
+fi
+for route in '0.0.0.0/1' '128.0.0.0/1'; do
+	if [ -n "$(ip -4 route show "$route")" ]; then
+		printf 'smoke-tun-host: pre-existing split route makes the baseline unsafe: %s\n' "$route" >&2
+		exit 1
+	fi
+done
+for route in '::/1' '8000::/1'; do
+	if [ -n "$(ip -6 route show "$route")" ]; then
+		printf 'smoke-tun-host: pre-existing split route makes the baseline unsafe: %s\n' "$route" >&2
+		exit 1
+	fi
+done
+
+temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/luch-tun-smoke.XXXXXX")
+resolver_before=$(stat -Lc '%d:%i:%s:%Y' /etc/resolv.conf)
+resolver_hash_before=$(sha256sum /etc/resolv.conf | awk '{ print $1 }')
+
+printf '%s\n' 'Host smoke: starting bounded TUN transaction'
+start_attempted=true
+if ! timeout 75 "$luch_bin" start --tun; then
+	printf '%s\n' 'smoke-tun-host: TUN start failed; inspect the command error and luch status' >&2
+	exit 1
+fi
+started=true
+start_attempted=false
+
+status_active=$("$luch_bin" status)
+printf '%s\n' "$status_active" >"$temporary_dir/status-active"
+if ! grep -qx 'Luch: running' "$temporary_dir/status-active" ||
+	! grep -qx 'Mode: TUN' "$temporary_dir/status-active" ||
+	! grep -qx 'Health: ready' "$temporary_dir/status-active"; then
+	printf '%s\n' 'smoke-tun-host: active status does not report a ready TUN runtime' >&2
+	exit 1
+fi
+if ! ip link show dev luch0 >/dev/null 2>&1; then
+	printf '%s\n' 'smoke-tun-host: luch0 is absent after successful start' >&2
+	exit 1
+fi
+
+env -u ALL_PROXY -u all_proxy -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy \
+	-u NO_PROXY -u no_proxy curl --fail --silent --show-error --output /dev/null \
+	--max-time 15 "$check_url"
+
+current_uid=$(id -u)
+found_luch=false
+found_xray=false
+for status_file in /proc/[0-9]*/status; do
+	[ -r "$status_file" ] || continue
+	process_name=$(awk '$1 == "Name:" { print $2; exit }' "$status_file")
+	process_uid=$(awk '$1 == "Uid:" { print $2; exit }' "$status_file")
+	[ "$process_uid" = "$current_uid" ] || continue
+	case "$process_name" in
+		luch) found_luch=true ;;
+		xray) found_xray=true ;;
+		*) continue ;;
+	esac
+	cap_eff=$(awk '$1 == "CapEff:" { print $2; exit }' "$status_file")
+	if [ "$cap_eff" != 0000000000000000 ]; then
+		printf 'smoke-tun-host: capability retained by process from %s\n' "$status_file" >&2
+		exit 1
+	fi
+done
+if [ "$found_luch" != true ] || [ "$found_xray" != true ]; then
+	printf '%s\n' 'smoke-tun-host: expected Luch and Xray processes were not both observed' >&2
+	exit 1
+fi
+if pgrep -x luch-tun-helper >/dev/null 2>&1; then
+	printf '%s\n' 'smoke-tun-host: short-lived helper remained running' >&2
+	exit 1
+fi
+
+printf '%s\n' 'Host smoke: stopping TUN transaction'
+timeout 75 "$luch_bin" stop
+started=false
+
+status_after=$("$luch_bin" status)
+if ! printf '%s\n' "$status_after" | grep -qx 'Luch: stopped'; then
+	printf '%s\n' 'smoke-tun-host: Luch did not report stopped after cleanup' >&2
+	exit 1
+fi
+if ip link show dev luch0 >/dev/null 2>&1; then
+	printf '%s\n' 'smoke-tun-host: luch0 remained after stop' >&2
+	exit 1
+fi
+for route in '0.0.0.0/1' '128.0.0.0/1'; do
+	if [ -n "$(ip -4 route show "$route")" ]; then
+		printf 'smoke-tun-host: split route remained after stop: %s\n' "$route" >&2
+		exit 1
+	fi
+done
+for route in '::/1' '8000::/1'; do
+	if [ -n "$(ip -6 route show "$route")" ]; then
+		printf 'smoke-tun-host: split route remained after stop: %s\n' "$route" >&2
+		exit 1
+	fi
+done
+if pgrep -x luch-tun-helper >/dev/null 2>&1; then
+	printf '%s\n' 'smoke-tun-host: helper process remained after stop' >&2
+	exit 1
+fi
+resolver_after=$(stat -Lc '%d:%i:%s:%Y' /etc/resolv.conf)
+resolver_hash_after=$(sha256sum /etc/resolv.conf | awk '{ print $1 }')
+if [ "$resolver_before" != "$resolver_after" ] || [ "$resolver_hash_before" != "$resolver_hash_after" ]; then
+	printf '%s\n' 'smoke-tun-host: resolver identity changed during smoke' >&2
+	exit 1
+fi
+
+printf '%s\n' 'Host smoke: PASS'
+printf '%s\n' 'TUN connectivity, unprivileged processes, stop cleanup, and unchanged resolver were verified.'
