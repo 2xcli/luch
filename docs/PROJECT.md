@@ -12,8 +12,9 @@ Last updated: 2026-09-01
   `docs/06-compatibility-check-and-runtime-hardening.md` records the current
   compatibility/check baseline, `docs/07-tun-host-connectivity-incident.md`
   is the active TUN incident record, and `docs/09-v0.2.0-release-gate.md`
-  governs the pending smoke and release decision. Future configurable traffic
-  routing is recorded separately in `docs/10-configurable-routing.md`.
+  governs the completed smoke and pending publication decision. Future
+  configurable traffic routing is recorded separately in
+  `docs/10-configurable-routing.md`.
 - For configurable-routing work, documentation and owner decisions may advance
   before `v0.2.0`, but no routing CLI, configuration, application, renderer, or
   runtime implementation may begin until the exact release commit passes Gate C
@@ -415,9 +416,10 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   cleanup were verified. The first end-to-end host traffic smoke exposed an
   outbound/bootstrap loop and was rolled back. Explicit stream binding,
   post-route HTTPS readiness, and pre-route hostname resolution with a
-  TUN-only Xray DNS pin are implemented in the current release candidate. The
-  final bounded owner-host smoke for that candidate remains pending; no release
-  tag is authorized before it passes.
+  TUN-only Xray DNS pin are implemented in release commit `210d4f5`. Exact
+  final untagged and locally tagged `v0.2.0` artifacts passed the bounded
+  owner-host traffic, privilege, cleanup, and unchanged-resolver-content smoke.
+  The annotated tag exists locally and publication remains pending.
 - Paired release build, fixed-path helper install/upgrade/uninstall, disposable
   Stage 6 laboratory, and bounded owner-host smoke scripts are implemented and
   tested within their documented non-host or preflight scopes.
@@ -457,8 +459,6 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   results; no automatic switching policy is currently approved.
 - Active-TUN checks remain deferred until Stage 6 proves that every probe's
   server connection is bound to the pre-TUN physical path.
-- Final bounded owner-host traffic smoke for the current hostname-bootstrap
-  correction and the resulting release decision.
 - Exact public rule/configuration syntax beyond the accepted global
   `luch route direct` and `luch route proxy` target, match semantics,
   category-asset lifecycle, DNS interaction, and verified TUN domain
@@ -489,7 +489,8 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] TUN core implementation, capability boundary, crash lifecycle,
   reload/rollback, truthful status, and disposable namespace gates complete.
 - [x] Capability helper installation and helper lifecycle smoke separately approved and complete.
-- [ ] Corrected end-to-end owner-host TUN traffic smoke succeeds with no residue.
+- [x] Corrected end-to-end owner-host TUN traffic smoke succeeds with no
+  interface, route, helper-process, or resolver-content residue.
 - [x] MIT license approved.
 - [x] Stable `module luch` identity approved independently from repository hosting.
 - [x] Human configuration format approved.
