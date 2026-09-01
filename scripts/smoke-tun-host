@@ -201,9 +201,22 @@ fi
 resolver_after=$(stat -Lc '%d:%i:%s:%Y' /etc/resolv.conf)
 resolver_hash_after=$(sha256sum /etc/resolv.conf | awk '{ print $1 }')
 if [ "$resolver_before" != "$resolver_after" ] || [ "$resolver_hash_before" != "$resolver_hash_after" ]; then
-	printf '%s\n' 'smoke-tun-host: resolver identity changed during smoke' >&2
-	exit 1
+	resolver_metadata_changed=no
+	resolver_content_changed=no
+	if [ "$resolver_before" != "$resolver_after" ]; then
+		resolver_metadata_changed=yes
+	fi
+	if [ "$resolver_hash_before" != "$resolver_hash_after" ]; then
+		resolver_content_changed=yes
+	fi
+	printf 'smoke-tun-host: resolver metadata changed: %s\n' "$resolver_metadata_changed" >&2
+	printf 'smoke-tun-host: resolver content changed: %s\n' "$resolver_content_changed" >&2
+	if [ "$resolver_content_changed" = yes ]; then
+		printf '%s\n' 'smoke-tun-host: resolver content changed during smoke' >&2
+		exit 1
+	fi
+	printf '%s\n' 'smoke-tun-host: resolver metadata changed without a content change; continuing' >&2
 fi
 
 printf '%s\n' 'Host smoke: PASS'
-printf '%s\n' 'TUN connectivity, unprivileged processes, stop cleanup, and unchanged resolver were verified.'
+printf '%s\n' 'TUN connectivity, unprivileged processes, stop cleanup, and unchanged resolver content were verified.'

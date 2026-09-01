@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-08-30
+Last updated: 2026-09-01
 
 ## Status And Authority
 
@@ -14,6 +14,12 @@ Last updated: 2026-08-30
   is the active TUN incident record, and `docs/09-v0.2.0-release-gate.md`
   governs the pending smoke and release decision. Future configurable traffic
   routing is recorded separately in `docs/10-configurable-routing.md`.
+- For configurable-routing work, documentation and owner decisions may advance
+  before `v0.2.0`, but no routing CLI, configuration, application, renderer, or
+  runtime implementation may begin until the exact release commit passes Gate C
+  in `docs/09-v0.2.0-release-gate.md` and its annotated `v0.2.0` tag is pushed.
+  The pushed annotated tag is the canonical release marker; the release-gate
+  evidence and this profile are the human-readable status record.
 - The owner will create the new repository. Its URL is publication metadata and may remain open; the stable Go module identity is `luch` and is not tied to a hosting account.
 
 ## Product Purpose
@@ -82,6 +88,13 @@ The main experience is:
   proxy outbound. A future routing feature must be explicitly user-configured,
   must preserve this behavior when absent, and must not enable Russian or any
   other regional policy by default.
+- The first approved post-`v0.2.0` routing scenario keeps proxy-aware clients
+  permanently configured for the loopback endpoint and lets the owner switch
+  the global egress explicitly between the selected proxy and direct host
+  access. Direct is a routing action, not a catalog endpoint or a third runtime
+  mode beside normal and TUN. The selected VLESS endpoint remains stored while
+  direct egress is active, and a proxy failure must never cause an automatic
+  direct fallback.
 - No shell `eval` contract is required. Static shell exports may be sourced normally.
 - Go module identity: `module luch`. Moving or renaming the repository must not force internal import rewrites for this binary-first project.
 
@@ -446,9 +459,11 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   server connection is bound to the pre-TUN physical path.
 - Final bounded owner-host traffic smoke for the current hostname-bootstrap
   correction and the resulting release decision.
-- Exact public syntax, match semantics, category-asset lifecycle, DNS
-  interaction, and verified TUN domain visibility for future configurable
-  traffic routing. No regional routing default is approved.
+- Exact public rule/configuration syntax beyond the accepted global
+  `luch route direct` and `luch route proxy` target, match semantics,
+  category-asset lifecycle, DNS interaction, and verified TUN domain
+  visibility for future configurable traffic routing. No regional routing
+  default is approved.
 - Whether TUN support expands beyond the initial Linux 5.10+ x86_64 baseline
   after portable code and cross-build checks pass. Normal proxy-mode platform
   support is unchanged.
@@ -488,6 +503,10 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   NUMBER` implemented with bounded real Xray+HTTPS probes and tested.
 - [x] Future routing direction approved as explicit user configuration with no
   built-in Russian or other regional default.
+- [x] Routing implementation is sequenced after the pushed annotated `v0.2.0`
+  release tag; only routing documentation and decisions may advance before it.
+- [x] Stable loopback `direct`/`proxy` egress switching is approved as the first
+  routing scenario, separate from endpoint selection and normal/TUN mode.
 - [ ] Configurable traffic routing separately designed, approved, and implemented.
 - [ ] Release gate passes and the next release tag is published.
 - [x] Approved core redesign implemented and verified; deferred features remain explicitly out of the first repository milestone.
