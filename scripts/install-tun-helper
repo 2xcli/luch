@@ -99,9 +99,20 @@ fi
 	sha256sum -c SHA256SUMS
 ) >/dev/null
 helper_metadata=$(go version -m "$artifact")
-if ! printf '%s\n' "$helper_metadata" | grep -Fqx 'path	luch/cmd/luch-tun-helper' ||
-	! printf '%s\n' "$helper_metadata" | grep -Fqx "build	vcs.revision=$revision" ||
-	printf '%s\n' "$helper_metadata" | grep -Fqx 'build	vcs.modified=true'; then
+if ! printf '%s\n' "$helper_metadata" | awk -v expected_revision="$revision" '
+	$1 == "path" {
+		path_count++
+		if ($2 == "luch/cmd/luch-tun-helper") path_matches = 1
+	}
+	$1 == "build" && $2 ~ /^vcs\.revision=/ {
+		revision_count++
+		if ($2 == "vcs.revision=" expected_revision) revision_matches = 1
+	}
+	$1 == "build" && $2 == "vcs.modified=true" { modified = 1 }
+	END {
+		exit !(path_count == 1 && path_matches && revision_count == 1 && revision_matches && !modified)
+	}
+'; then
 	printf '%s\n' 'install-tun-helper: helper build metadata does not match the clean paired release' >&2
 	exit 1
 fi
