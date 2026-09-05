@@ -10,11 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"luch/internal/application"
@@ -24,7 +21,6 @@ import (
 const (
 	probeReadinessTimeout = 3 * time.Second
 	probeOperationTimeout = 15 * time.Second
-	probeStopTimeout      = time.Second
 	probeBodyLimit        = 64 << 10
 	probeRedirectLimit    = 3
 )
@@ -84,110 +80,16 @@ func safeProbeFailure(err error) application.ProbeFailure {
 	return application.ProbeFailureNetwork
 }
 
-// Probe starts one isolated Xray instance, performs a real HTTPS request
-// through its loopback SOCKS inbound, and removes every owned resource before
-// returning. It deliberately does not acquire or modify the main runtime lease.
-func (r *Runtime) Probe(ctx context.Context, request application.ProbeRequest) (application.ProbeMeasurement, error) {
-	ctx, cancel := context.WithTimeout(ctx, probeOperationTimeout)
+// Probe is the single-endpoint convenience path through the same batch lifecycle.
+func (r *Runtime) Probe(ctx context.Context, request application.ProbeRequest) (measurement application.ProbeMeasurement, err error) {
+	ctx, cancel := context.WithTimeout(ctx, application.CheckWorkBudget)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return application.ProbeMeasurement{}, contextProbeError(err)
-	}
-	target, err := parseProbeURL(request.TargetURL)
+	batch, err := r.PrepareCheck(ctx, []application.ProbeRequest{request})
 	if err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureHTTP, err)
+		return measurement, err
 	}
-	executable, err := r.lookPath(request.XrayPath)
-	if err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(
-			application.ProbeFailureXray, fmt.Errorf("find Xray executable: %w", err),
-		)
-	}
-	if err := verifyUnprivilegedExecutable(executable); err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureXray, err)
-	}
-	port, releasePort, err := reserveProbePort()
-	if err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureXray, err)
-	}
-	defer releasePort()
-	config, err := Render(request.Endpoint, port)
-	if err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureXray, err)
-	}
-	if err := secureRuntimeDir(r.runtimeDir); err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureXray, err)
-	}
-	directory, err := os.MkdirTemp(r.runtimeDir, ".check-*")
-	if err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(
-			application.ProbeFailureXray, fmt.Errorf("create private check directory: %w", err),
-		)
-	}
-	defer os.RemoveAll(directory)
-	if err := os.Chmod(directory, 0o700); err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(
-			application.ProbeFailureXray, fmt.Errorf("secure private check directory: %w", err),
-		)
-	}
-	configPath := filepath.Join(directory, "xray.json")
-	if err := writePrivateConfig(configPath, config); err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureXray, err)
-	}
-	environment := withoutProxyVariables(r.environ())
-	if err := r.validate(ctx, executable, environment, configPath, config, true); err != nil {
-		if ctx.Err() != nil {
-			return application.ProbeMeasurement{}, contextProbeError(ctx.Err())
-		}
-		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureXray, err)
-	}
-
-	diagnostic := &tailBuffer{limit: diagnosticCaptureLimit}
-	diagnosticReader, diagnosticWriter, err := os.Pipe()
-	if err != nil {
-		return application.ProbeMeasurement{}, application.NewProbeError(
-			application.ProbeFailureXray, fmt.Errorf("create check diagnostic pipe: %w", err),
-		)
-	}
-	command := r.command(executable, environment, "run", "-c", configPath)
-	command.Stdout = diagnosticWriter
-	command.Stderr = diagnosticWriter
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	if err := command.Start(); err != nil {
-		_ = diagnosticWriter.Close()
-		_ = diagnosticReader.Close()
-		return application.ProbeMeasurement{}, application.NewProbeError(
-			application.ProbeFailureXray, fmt.Errorf("start check Xray: %w", err),
-		)
-	}
-	_ = diagnosticWriter.Close()
-	diagnosticDone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(diagnostic, diagnosticReader)
-		close(diagnosticDone)
-	}()
-	session := &Session{command: command, done: make(chan struct{})}
-	go func() {
-		session.mu.Lock()
-		session.result = processResult(command.Wait())
-		session.mu.Unlock()
-		close(session.done)
-	}()
-	defer func() {
-		_ = session.Stop(probeStopTimeout)
-		_ = diagnosticReader.Close()
-		<-diagnosticDone
-	}()
-
-	proxyAddress := net.JoinHostPort(loopbackAddress, strconv.Itoa(port))
-	if err := waitForSOCKS(ctx, proxyAddress, session, diagnostic, configPath, config, r.probeReadyTimeout); err != nil {
-		return application.ProbeMeasurement{}, err
-	}
-	measurement, err := r.probeHTTPS(ctx, proxyAddress, target)
-	if err != nil {
-		return application.ProbeMeasurement{}, err
-	}
-	return measurement, nil
+	defer func() { err = errors.Join(err, batch.Close()) }()
+	return batch.Probe(ctx, 0)
 }
 
 func availableProbePort() (int, error) {
@@ -238,9 +140,6 @@ func waitForSOCKS(
 	ctx context.Context,
 	proxyAddress string,
 	session *Session,
-	diagnostic *tailBuffer,
-	configPath string,
-	config []byte,
 	readinessTimeout time.Duration,
 ) error {
 	if readinessTimeout <= 0 {
@@ -251,12 +150,17 @@ func waitForSOCKS(
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		connection, err := net.DialTimeout("tcp4", proxyAddress, 100*time.Millisecond)
+		if err := readinessCtx.Err(); err != nil {
+			return contextProbeError(err)
+		}
+		connection, err := (&net.Dialer{Timeout: 100 * time.Millisecond}).DialContext(readinessCtx, "tcp4", proxyAddress)
 		if err == nil {
+			stop := context.AfterFunc(readinessCtx, func() { _ = connection.Close() })
 			if deadline, ok := readinessCtx.Deadline(); ok {
 				_ = connection.SetDeadline(deadline)
 			}
 			err = negotiateSOCKS5(connection)
+			stop()
 			_ = connection.Close()
 			if err == nil {
 				return nil
@@ -264,15 +168,7 @@ func waitForSOCKS(
 		}
 		select {
 		case <-session.Done():
-			detail := sanitizeXrayDiagnostic(diagnostic.String(), configPath, config)
-			if detail == "" {
-				if processErr := session.Wait(); processErr != nil {
-					detail = processErr.Error()
-				} else {
-					detail = "Xray exited before its check proxy became ready"
-				}
-			}
-			return application.NewProbeError(application.ProbeFailureXray, errors.New(detail))
+			return application.NewProbeError(application.ProbeFailureXray, errors.New("Xray exited before its check proxy became ready"))
 		case <-readinessCtx.Done():
 			if ctx.Err() != nil {
 				return contextProbeError(ctx.Err())
@@ -307,6 +203,7 @@ func (r *Runtime) probeHTTPS(ctx context.Context, proxyAddress string, target *u
 		MaxIdleConns:           0,
 		MaxResponseHeaderBytes: 64 << 10,
 	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {

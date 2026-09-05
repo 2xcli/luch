@@ -1,6 +1,7 @@
 package background
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -48,13 +49,23 @@ func (c client) applySelection(expectedEndpointID string) (controlResponse, erro
 }
 
 func (c client) callRequest(request controlRequest) (controlResponse, error) {
+	return c.callRequestContext(context.Background(), request)
+}
+
+func (c client) callRequestContext(ctx context.Context, request controlRequest) (controlResponse, error) {
 	budget := clientBudget(request.Command)
-	connection, err := net.DialTimeout("unix", c.socketPath, controlReadTimeout)
+	connection, err := (&net.Dialer{Timeout: controlReadTimeout}).DialContext(ctx, "unix", c.socketPath)
 	if err != nil {
 		return controlResponse{}, err
 	}
 	defer connection.Close()
-	if err := connection.SetDeadline(time.Now().Add(budget)); err != nil {
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+	deadline := time.Now().Add(budget)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	if err := connection.SetDeadline(deadline); err != nil {
 		return controlResponse{}, fmt.Errorf("set control deadline: %w", err)
 	}
 	if err := json.NewEncoder(connection).Encode(request); err != nil {

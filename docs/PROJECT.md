@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-09-01
+Last updated: 2026-09-05
 
 ## Status And Authority
 
@@ -10,7 +10,8 @@ Last updated: 2026-09-01
   `docs/04-background-runtime.md` records the implemented background manager,
   `docs/05-xray-tun-background-mode.md` records the staged TUN implementation,
   `docs/06-compatibility-check-and-runtime-hardening.md` records the current
-  compatibility/check baseline, `docs/07-tun-host-connectivity-incident.md`
+  compatibility baseline; its check scheduling is superseded by
+  `docs/11-bounded-source-check.md`. `docs/07-tun-host-connectivity-incident.md`
   is the active TUN incident record, and `docs/09-v0.2.0-release-gate.md`
   governs the completed smoke and pending publication decision. Future
   configurable traffic routing is recorded separately in
@@ -55,11 +56,12 @@ The main experience is:
   supported keys are `port`, `xray_path`, and optional `check_url`.
 - Xray is discovered from `PATH` unless `xray_path` is configured. Luch does not install or update Xray in the initial release.
 - Direct links are read from stdin, with terminal echo disabled for interactive input. Credentials never belong in command arguments.
-- `luch check` performs a real HTTPS request through an isolated Xray child:
+- `luch check` performs real HTTPS requests through one isolated batch Xray:
   no arguments checks the selected server, `SOURCE` checks that source's
-  current servers with at most four workers, and `SOURCE NUMBER` checks one
-  server without selecting it. It is not ICMP, TCP-open-only, or a bandwidth
-  test.
+  current servers concurrently, and `SOURCE NUMBER` checks one server without
+  selecting it. Every form has one 15-second collection budget: 14 seconds for
+  preparation and probes, with one second reserved for cleanup and output.
+  It is not ICMP, TCP-open-only, or a bandwidth test.
 - The default check target is
   `https://www.gstatic.com/generate_204`; `check_url` may override it with an
   absolute HTTPS URL. Output names the contacted host, and Luch sends no
@@ -84,7 +86,7 @@ The main experience is:
   stores or pipes a sudo password and never runs a shell for TUN operations.
 - Firewall mutation, system-proxy mutation, GUI control, LAN gateway behavior,
   and non-loopback listeners remain out of scope.
-- The current generated Xray configuration has no user traffic-routing policy
+- The normal/TUN generated Xray configuration has no user traffic-routing policy
   and no direct outbound. Every connection that reaches Xray uses the selected
   proxy outbound. A future routing feature must be explicitly user-configured,
   must preserve this behavior when absent, and must not enable Russian or any
@@ -134,15 +136,19 @@ stored selection separately from the active server kept or restored by
 rollback.
 
 `luch check` tests the selected server. `luch check SOURCE` tests the current
-servers in one source with at most four concurrent probes. `luch check SOURCE
+servers in one source concurrently, without worker waves. `luch check SOURCE
 NUMBER` tests one displayed server. None of these forms changes durable
 selection, refreshes a subscription, uses the configured main proxy port, or
-touches a running normal manager. Each row is based on an isolated Xray child
-and an accepted proxied HTTPS response; successful rows are sorted by measured
-latency and failures follow in source order. The measurement starts with the
+mutates a running normal manager. One isolated Xray serves the whole check,
+with a separate loopback inbound mapped to each row's own proxy outbound.
+Each successful row requires an accepted proxied HTTPS response. Successful
+rows are sorted by measured latency; failures follow in source order. The measurement starts with the
 HTTPS request and ends at accepted response headers, so Xray validation and
-startup are excluded. Exit status is zero only when every requested server
-succeeds, one when any probe fails, and two for invalid command usage.
+startup are excluded from latency but included in the common work deadline.
+Completed successes survive other rows timing out; unfinished rows report
+`timeout`, not proof of permanent server unavailability. Exit status is zero
+only when every requested server and cleanup succeed, one on failure, and two
+for invalid command usage. The table and source numbers are unchanged.
 
 Checking while a normal manager is active is allowed because probes own
 separate ports, files, and processes. Checking while TUN mode is active is
@@ -276,15 +282,25 @@ runtime lock. The collector holds a separate shared mode guard for the whole
 operation; TUN startup requires the exclusive side of that guard before any
 network preparation. This permits checks beside a normal manager while making
 a concurrent TUN start fail safely. The application layer snapshots the
-requested endpoints and schedules at most four immutable probe requests. Each
-probe validates an owner-only
-generated configuration, starts one Xray child on a reserved ephemeral
-loopback port, requires a SOCKS5 handshake, and sends one bounded HTTPS request
-through that proxy with normal certificate verification. Redirects remain
-HTTPS and are capped at three; response headers and body are bounded, and the
-body is not used for latency. Each probe has a 15-second operation deadline.
-Cancellation or completion terminates and reaps the owned process group and
-removes only that probe's private directory. Probe diagnostics are bounded and
+requested endpoints and schedules all immutable probe requests concurrently.
+The adapter validates one owner-only generated collection configuration, then
+starts one Xray child with unique reserved ephemeral loopback ports and explicit
+inbound-to-outbound mappings. These mappings exist only in temporary check JSON;
+they do not implement configurable routing for user traffic. Each probe requires
+a SOCKS5 handshake and sends bounded HTTPS through its own outbound with normal
+certificate verification. Redirects remain HTTPS and are capped at three;
+response headers and body are bounded, and the body is not used for latency.
+One shared 14-second work deadline starts before catalog lock acquisition and
+covers read-only manager inspection, preparation, validation and all probes.
+Shorter caller deadlines and cancellation apply throughout those waits.
+Cancellation or completion terminates and reaps the owned process group, with
+SIGKILL escalation after 500 ms, and removes only the batch's private directory
+and port reservations. One second of the 15-second budget is reserved for
+cleanup and output. This userspace budget cannot bound OS suspension,
+uninterruptible kernel I/O or a blocked output consumer.
+Parse/render failures are row-local; shared core validation/startup failures
+produce safe `xray` failures for the remaining rows without serial retries.
+Runtime diagnostics are discarded; validation diagnostics are bounded and
 redacted. The workflow never writes catalog state or invokes runtime control
 other than read-only active-mode inspection.
 
@@ -303,7 +319,7 @@ other than read-only active-mode inspection.
   and other-VPN routes direct. It uses owned split-default routes for each
   usable public address family and binds Xray outbound sockets to the physical
   interface selected before TUN activation.
-- TUN route capture and Xray traffic routing are separate layers. The current
+- TUN route capture and Xray traffic routing are separate layers. The normal/TUN
   Xray renderer has one selected proxy outbound, so captured public traffic is
   proxied unless a more-specific host route kept it outside TUN. No configurable
   Xray direct/proxy split is implemented yet.
@@ -393,15 +409,20 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   endpoint checks, and foreground `luch run` with the approved `10808` default.
 - XDG configuration, path resolution, durable catalog storage, private generated Xray configuration, single-run locking, port preflight, Xray validation, signal forwarding, and child exit propagation are implemented.
 - CLI presentation is separated from application workflows through explicit storage, parser, subscription-loader, and runtime ports.
-- Real endpoint checks use an application-owned four-worker collector and a
-  separate Xray probe port. They run one validated isolated Xray and one
-  bounded HTTPS request per endpoint, report safe failure categories, preserve
+- Real endpoint checks use an application-owned concurrent collector and a
+  prepared Xray batch port. They validate and run one isolated Xray for the
+  collection, with one mapped inbound/outbound and bounded HTTPS request per
+  renderable endpoint under a shared 14-second work deadline plus a one-second
+  cleanup/output reserve. They report safe failure categories, preserve
   selection and active normal runtime, and reject active TUN until physical
   route binding is proven. A shared check/exclusive-TUN mode guard prevents a
   TUN start from racing that inspection. Synthetic SOCKS5/TLS/HTTP tests and a
   real Xray v26.6.22 VLESS+HTTPS test cover success, invalid credentials, TLS
   and HTTP failures, TCP-open without SOCKS readiness, deadlines, redaction,
-  and cleanup.
+  and cleanup. The 23-row all-hanging HTTPS test completes below 15 seconds
+  including SIGKILL/reaping when SIGTERM is ignored. Real-Xray mixed results
+  prove row mapping; 2000-row rendering and core validation pass. Catalog-lock
+  contention and control-socket waits honor the caller's check deadline.
 - Detached `start`, private control status, manual reload with rollback, stop,
   and bounded lifecycle logs are implemented as recorded in
   `docs/04-background-runtime.md`. `use` stores a stable desired selection and
@@ -502,6 +523,9 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Application workflows separated from CLI presentation through explicit ports.
 - [x] Non-mutating `luch check`, `luch check SOURCE`, and `luch check SOURCE
   NUMBER` implemented with bounded real Xray+HTTPS probes and tested.
+- [x] One 15-second collection budget and concurrent batch-Xray checks replace
+  four-worker/per-endpoint deadlines; mixed results, hanging probes, cleanup,
+  and 2000-row render/core validation are verified.
 - [x] Future routing direction approved as explicit user configuration with no
   built-in Russian or other regional default.
 - [x] Routing implementation is sequenced after the pushed annotated `v0.2.0`

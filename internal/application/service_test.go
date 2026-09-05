@@ -50,6 +50,27 @@ func (r *recordingRuntime) Probe(_ context.Context, request application.ProbeReq
 	return application.ProbeMeasurement{}, nil
 }
 
+type testCheckBatch struct {
+	requests []application.ProbeRequest
+	probe    func(context.Context, application.ProbeRequest) (application.ProbeMeasurement, error)
+	close    func() error
+}
+
+func (b *testCheckBatch) Probe(ctx context.Context, index int) (application.ProbeMeasurement, error) {
+	return b.probe(ctx, b.requests[index])
+}
+
+func (b *testCheckBatch) Close() error {
+	if b.close != nil {
+		return b.close()
+	}
+	return nil
+}
+
+func (r *recordingRuntime) PrepareCheck(_ context.Context, requests []application.ProbeRequest) (application.CheckBatch, error) {
+	return &testCheckBatch{requests: requests, probe: r.Probe}, nil
+}
+
 func newService(t *testing.T, runtime testRuntime) (*application.Service, *storage.Store) {
 	t.Helper()
 	root := t.TempDir()
@@ -151,13 +172,38 @@ func TestRunNotifiesBeforeStartingRuntime(t *testing.T) {
 }
 
 type scriptedProber struct {
-	mu         sync.Mutex
-	current    int
-	maxCurrent int
-	calls      []string
-	latencies  map[string]time.Duration
-	errors     map[string]error
-	release    <-chan struct{}
+	mu           sync.Mutex
+	current      int
+	maxCurrent   int
+	calls        []string
+	latencies    map[string]time.Duration
+	errors       map[string]error
+	release      <-chan struct{}
+	prepared     int
+	closed       int
+	deadlines    []time.Time
+	prepareErr   error
+	closeErr     error
+	hangNames    map[string]bool
+	prepareDelay time.Duration
+}
+
+func (p *scriptedProber) PrepareCheck(ctx context.Context, requests []application.ProbeRequest) (application.CheckBatch, error) {
+	p.prepared++
+	if p.prepareDelay > 0 {
+		select {
+		case <-time.After(p.prepareDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if p.prepareErr != nil {
+		return nil, p.prepareErr
+	}
+	return &testCheckBatch{requests: requests, probe: p.Probe, close: func() error {
+		p.closed++
+		return p.closeErr
+	}}, nil
 }
 
 func (p *scriptedProber) AcquireCheckGuard() (application.CheckGuard, error) {
@@ -171,13 +217,15 @@ func (p *scriptedProber) Probe(ctx context.Context, request application.ProbeReq
 		p.maxCurrent = p.current
 	}
 	p.calls = append(p.calls, request.Endpoint.Name)
+	deadline, _ := ctx.Deadline()
+	p.deadlines = append(p.deadlines, deadline)
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		p.current--
 		p.mu.Unlock()
 	}()
-	if p.release != nil {
+	if p.release != nil && (p.hangNames == nil || p.hangNames[request.Endpoint.Name]) {
 		select {
 		case <-p.release:
 		case <-ctx.Done():
@@ -236,10 +284,10 @@ func TestCheckSourceSortsReadyByLatencyAndFailuresByNumber(t *testing.T) {
 	}
 }
 
-func TestCheckSourceUsesAtMostFourWorkers(t *testing.T) {
+func TestCheckSourceStartsAllRowsTogetherInOneBatch(t *testing.T) {
 	release := make(chan struct{})
 	prober := &scriptedProber{latencies: map[string]time.Duration{}, errors: map[string]error{}, release: release}
-	service, _ := newProbeService(t, prober, 8)
+	service, _ := newProbeService(t, prober, 23)
 	done := make(chan error, 1)
 	go func() {
 		_, err := service.CheckSource(context.Background(), domain.ManualSource, nil)
@@ -250,14 +298,14 @@ func TestCheckSourceUsesAtMostFourWorkers(t *testing.T) {
 		prober.mu.Lock()
 		current, maximum := prober.current, prober.maxCurrent
 		prober.mu.Unlock()
-		if current == 4 {
-			if maximum != 4 {
+		if current == 23 {
+			if maximum != 23 {
 				t.Fatalf("maximum concurrency = %d", maximum)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("workers did not reach four concurrent probes: current=%d max=%d", current, maximum)
+			t.Fatalf("not all rows started concurrently: current=%d max=%d", current, maximum)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -267,8 +315,13 @@ func TestCheckSourceUsesAtMostFourWorkers(t *testing.T) {
 	}
 	prober.mu.Lock()
 	defer prober.mu.Unlock()
-	if prober.maxCurrent != 4 || len(prober.calls) != 8 {
+	if prober.maxCurrent != 23 || len(prober.calls) != 23 || prober.prepared != 1 || prober.closed != 1 {
 		t.Fatalf("maximum=%d calls=%d", prober.maxCurrent, len(prober.calls))
+	}
+	for _, deadline := range prober.deadlines {
+		if !deadline.Equal(prober.deadlines[0]) {
+			t.Fatal("rows received different deadlines")
+		}
 	}
 }
 
@@ -277,14 +330,93 @@ func TestCheckSourceCancellationReturnsCanceledRows(t *testing.T) {
 	prober := &scriptedProber{latencies: map[string]time.Duration{}, errors: map[string]error{}, release: release}
 	service, _ := newProbeService(t, prober, 5)
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan application.CheckSummary, 1)
+	go func() {
+		summary, _ := service.CheckSource(ctx, domain.ManualSource, nil)
+		done <- summary
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		prober.mu.Lock()
+		started := len(prober.calls) == 5
+		prober.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("probes never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	cancel()
-	summary, err := service.CheckSource(ctx, domain.ManualSource, nil)
-	if err == nil || summary.Failed != 5 {
-		t.Fatalf("summary=%+v error=%v", summary, err)
+	summary := <-done
+	if summary.Failed != 5 {
+		t.Fatalf("summary=%+v", summary)
 	}
 	for _, result := range summary.Results {
 		if result.Failure != application.ProbeFailureCanceled {
 			t.Fatalf("canceled result = %+v", result)
 		}
+	}
+}
+
+func TestCheckSourcePreservesReadyRowsWhenSharedBudgetExpires(t *testing.T) {
+	prober := &scriptedProber{
+		latencies: map[string]time.Duration{"server1": time.Millisecond},
+		release:   make(chan struct{}), hangNames: map[string]bool{"server2": true, "server3": true},
+		prepareDelay: 50 * time.Millisecond,
+	}
+	service, _ := newProbeService(t, prober, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	summary, err := service.CheckSource(ctx, "manual", nil)
+	if err == nil || summary.Succeeded != 1 || summary.Failed != 2 || summary.Results[0].Name != "server1" {
+		t.Fatalf("summary=%+v error=%v", summary, err)
+	}
+	for _, result := range summary.Results[1:] {
+		if result.Failure != application.ProbeFailureTimeout {
+			t.Fatalf("failure=%s", result.Failure)
+		}
+	}
+	if prober.prepared != 1 || prober.closed != 1 {
+		t.Fatalf("prepare=%d close=%d", prober.prepared, prober.closed)
+	}
+	for _, deadline := range prober.deadlines {
+		want, _ := ctx.Deadline()
+		if !deadline.Equal(want) {
+			t.Fatal("preparation reset work deadline")
+		}
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("shared deadline ignored")
+	}
+}
+
+func TestCheckBatchFailureAndCleanupFailureReturnNonzero(t *testing.T) {
+	for _, stage := range []string{"prepare", "cleanup"} {
+		t.Run(stage, func(t *testing.T) {
+			prober := &scriptedProber{}
+			if stage == "prepare" {
+				prober.prepareErr = errors.New("private-key")
+			} else {
+				prober.closeErr = errors.New("private-key")
+			}
+			service, _ := newProbeService(t, prober, 3)
+			summary, err := service.CheckSource(context.Background(), "manual", nil)
+			if err == nil || strings.Contains(err.Error(), "private-key") {
+				t.Fatalf("unsafe or absent error=%v", err)
+			}
+			if len(summary.Results) != 3 {
+				t.Fatal("missing result rows")
+			}
+			if stage == "prepare" && summary.Failed != 3 {
+				t.Fatal("batch startup failure not reported")
+			}
+			if stage == "cleanup" && prober.closed != 1 {
+				t.Fatal("cleanup not attempted")
+			}
+		})
 	}
 }

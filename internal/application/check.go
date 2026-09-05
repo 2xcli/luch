@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	checkWorkerLimit  = 4
-	checkProbeTimeout = 15 * time.Second
+	CheckOperationBudget = 15 * time.Second
+	CheckCleanupReserve  = time.Second
+	CheckWorkBudget      = CheckOperationBudget - CheckCleanupReserve
 )
 
 type ProbeFailure string
@@ -35,6 +36,14 @@ type ProbeRequest struct {
 }
 
 type CheckGuard interface {
+	Close() error
+}
+
+// CheckBatch owns a prepared collection. Probe is safe for concurrent calls
+// on distinct request indexes. Close is called after all probes have returned
+// and must reap owned processes within CheckCleanupReserve.
+type CheckBatch interface {
+	Probe(context.Context, int) (ProbeMeasurement, error)
 	Close() error
 }
 
@@ -102,7 +111,9 @@ type probeCandidate struct {
 }
 
 func (s *Service) CheckSelected(ctx context.Context, control RuntimeControl) (CheckSummary, error) {
-	catalog, err := s.store.Read()
+	ctx, cancel := context.WithTimeout(ctx, CheckWorkBudget)
+	defer cancel()
+	catalog, err := s.checkCatalog(ctx)
 	if err != nil {
 		return CheckSummary{}, err
 	}
@@ -121,7 +132,9 @@ func (s *Service) CheckSelected(ctx context.Context, control RuntimeControl) (Ch
 }
 
 func (s *Service) CheckSource(ctx context.Context, sourceName string, control RuntimeControl) (CheckSummary, error) {
-	catalog, err := s.store.Read()
+	ctx, cancel := context.WithTimeout(ctx, CheckWorkBudget)
+	defer cancel()
+	catalog, err := s.checkCatalog(ctx)
 	if err != nil {
 		return CheckSummary{}, err
 	}
@@ -140,7 +153,9 @@ func (s *Service) CheckSource(ctx context.Context, sourceName string, control Ru
 }
 
 func (s *Service) CheckEndpoint(ctx context.Context, sourceName string, number int, control RuntimeControl) (CheckSummary, error) {
-	catalog, err := s.store.Read()
+	ctx, cancel := context.WithTimeout(ctx, CheckWorkBudget)
+	defer cancel()
+	catalog, err := s.checkCatalog(ctx)
 	if err != nil {
 		return CheckSummary{}, err
 	}
@@ -163,7 +178,13 @@ func (s *Service) check(ctx context.Context, control RuntimeControl, candidates 
 	var active *ActiveRuntime
 	if control != nil {
 		var err error
-		active, err = control.Active()
+		if contextual, ok := control.(interface {
+			ActiveContext(context.Context) (*ActiveRuntime, error)
+		}); ok {
+			active, err = contextual.ActiveContext(ctx)
+		} else {
+			active, err = control.Active()
+		}
 		if err != nil {
 			return CheckSummary{}, fmt.Errorf("inspect running Luch before check: %w", err)
 		}
@@ -193,40 +214,7 @@ func (s *Service) check(ctx context.Context, control RuntimeControl, candidates 
 		return CheckSummary{}, errors.New("configured check URL has no target host")
 	}
 
-	results := make([]ProbeResult, len(candidates))
-	jobs := make(chan int)
-	workers := min(checkWorkerLimit, len(candidates))
-	var group sync.WaitGroup
-	group.Add(workers)
-	for range workers {
-		go func() {
-			defer group.Done()
-			for index := range jobs {
-				candidate := candidates[index]
-				probeCtx, cancel := context.WithTimeout(ctx, checkProbeTimeout)
-				measurement, probeErr := s.prober.Probe(probeCtx, ProbeRequest{
-					Endpoint: candidate.endpoint, XrayPath: settings.XrayPath, TargetURL: settings.CheckURL,
-				})
-				cancel()
-				result := ProbeResult{
-					Source: candidate.source, Number: candidate.number, Name: candidate.endpoint.Name,
-				}
-				if probeErr == nil {
-					result.Status = ProbeStatusReady
-					result.Latency = measurement.Latency
-				} else {
-					result.Status = ProbeStatusFailed
-					result.Failure = probeFailure(probeCtx, ctx, probeErr)
-				}
-				results[index] = result
-			}
-		}()
-	}
-	for index := range candidates {
-		jobs <- index
-	}
-	close(jobs)
-	group.Wait()
+	results, cleanupErr := s.collectChecks(ctx, candidates, settings)
 
 	sort.SliceStable(results, func(left, right int) bool {
 		leftReady := results[left].Status == ProbeStatusReady
@@ -251,9 +239,60 @@ func (s *Service) check(ctx context.Context, control RuntimeControl, candidates 
 		}
 	}
 	if summary.Failed > 0 {
-		return summary, &CheckFailedError{Failed: summary.Failed, Total: len(results)}
+		return summary, errors.Join(&CheckFailedError{Failed: summary.Failed, Total: len(results)}, cleanupErr)
 	}
-	return summary, nil
+	return summary, cleanupErr
+}
+
+func (s *Service) checkCatalog(ctx context.Context) (domain.Catalog, error) {
+	if contextual, ok := s.store.(interface {
+		ReadContext(context.Context) (domain.Catalog, error)
+	}); ok {
+		return contextual.ReadContext(ctx)
+	}
+	return s.store.Read()
+}
+
+func (s *Service) collectChecks(ctx context.Context, candidates []probeCandidate, settings Settings) (results []ProbeResult, cleanupErr error) {
+	results = make([]ProbeResult, len(candidates))
+	requests := make([]ProbeRequest, len(candidates))
+	for index, candidate := range candidates {
+		results[index] = ProbeResult{Source: candidate.source, Number: candidate.number, Name: candidate.endpoint.Name}
+		requests[index] = ProbeRequest{Endpoint: candidate.endpoint, XrayPath: settings.XrayPath, TargetURL: settings.CheckURL}
+	}
+	batch, err := s.prober.PrepareCheck(ctx, requests)
+	if err == nil && batch == nil {
+		err = errors.New("server checker returned no prepared batch")
+	}
+	if err != nil {
+		for index := range results {
+			results[index].Status = ProbeStatusFailed
+			results[index].Failure = probeFailure(ctx, ctx, err)
+		}
+		return results, nil
+	}
+	defer func() {
+		if err := batch.Close(); err != nil {
+			// Infrastructure errors can include paths or credentials. Keep the
+			// CLI diagnostic bounded and independent of the underlying error.
+			cleanupErr = errors.New("check resource cleanup failed")
+		}
+	}()
+	var group sync.WaitGroup
+	for index := range candidates {
+		group.Go(func() {
+			measurement, err := batch.Probe(ctx, index)
+			if err == nil {
+				results[index].Status = ProbeStatusReady
+				results[index].Latency = measurement.Latency
+			} else {
+				results[index].Status = ProbeStatusFailed
+				results[index].Failure = probeFailure(ctx, ctx, err)
+			}
+		})
+	}
+	group.Wait()
+	return results, nil
 }
 
 func probeFailure(probeCtx, parent context.Context, err error) ProbeFailure {

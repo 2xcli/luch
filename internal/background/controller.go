@@ -161,7 +161,11 @@ func (c *Controller) ApplySelection(expectedEndpointID string) (*application.Act
 }
 
 func (c *Controller) Active() (*application.ActiveRuntime, error) {
-	response, err := c.client().call("status")
+	return c.ActiveContext(context.Background())
+}
+
+func (c *Controller) ActiveContext(ctx context.Context) (*application.ActiveRuntime, error) {
+	response, err := c.client().callRequestContext(ctx, controlRequest{Version: controlProtocolVersion, Command: "status"})
 	if isNotRunning(err) {
 		return nil, nil
 	}

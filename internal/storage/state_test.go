@@ -1,13 +1,34 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"luch/internal/domain"
 )
+
+func TestCheckCatalogReadDeadlineWhileWriterHoldsLock(t *testing.T) {
+	store, _ := testStore(t)
+	unlock, err := store.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := store.ReadContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error=%v", err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatal("catalog lock ignored deadline")
+	}
+}
 
 func TestStateCompatibilityBoundaryKeepsVersionOneAndRejectsUnknown(t *testing.T) {
 	baseline := stateDTO{Version: 1, Sources: []sourceDTO{{Name: domain.ManualSource, Kind: string(domain.SourceManual), Endpoints: []endpointDTO{}}}}

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"luch/internal/domain"
 )
@@ -49,7 +51,12 @@ func NewStore(paths Paths) *Store {
 }
 
 func (s *Store) Read() (domain.Catalog, error) {
-	unlock, err := s.lock()
+	return s.ReadContext(context.Background())
+}
+
+// ReadContext bounds lock contention for time-limited checks.
+func (s *Store) ReadContext(ctx context.Context) (domain.Catalog, error) {
+	unlock, err := s.lockContext(ctx)
 	if err != nil {
 		return domain.Catalog{}, err
 	}
@@ -75,6 +82,13 @@ func (s *Store) Update(change func(*domain.Catalog) error) error {
 }
 
 func (s *Store) lock() (func(), error) {
+	return s.lockContext(context.Background())
+}
+
+func (s *Store) lockContext(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := secureDir(s.paths.DataDir); err != nil {
 		return nil, err
 	}
@@ -87,9 +101,21 @@ func (s *Store) lock() (func(), error) {
 		file.Close()
 		return nil, fmt.Errorf("secure state lock: %w", err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("lock state: %w", err)
+	for {
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			file.Close()
+			return nil, fmt.Errorf("lock state: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			file.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	return func() {
 		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)

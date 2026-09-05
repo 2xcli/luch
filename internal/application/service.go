@@ -45,7 +45,7 @@ type Runtime interface {
 
 type EndpointProber interface {
 	AcquireCheckGuard() (CheckGuard, error)
-	Probe(context.Context, ProbeRequest) (ProbeMeasurement, error)
+	PrepareCheck(context.Context, []ProbeRequest) (CheckBatch, error)
 }
 
 type SourceSummary struct {

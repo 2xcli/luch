@@ -148,26 +148,38 @@ func RenderTUN(endpoint domain.Endpoint, localPort int, options TUNRenderOptions
 }
 
 func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions) ([]byte, error) {
+	result, err := renderDocument(endpoint, localPort, tunOptions)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode Xray configuration: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+func renderDocument(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions) (document, error) {
 	if localPort < 1 || localPort > 65535 {
-		return nil, errors.New("local proxy port must be between 1 and 65535")
+		return document{}, errors.New("local proxy port must be between 1 and 65535")
 	}
 	if endpoint.Protocol != domain.ProtocolVLESS {
-		return nil, fmt.Errorf("protocol %q cannot be rendered yet", endpoint.Protocol)
+		return document{}, fmt.Errorf("protocol %q cannot be rendered yet", endpoint.Protocol)
 	}
 	config, err := vless.Decode(endpoint.Link)
 	if err != nil {
-		return nil, fmt.Errorf("decode selected VLESS endpoint: %w", err)
+		return document{}, fmt.Errorf("decode selected VLESS endpoint: %w", err)
 	}
 	stream, err := renderStream(config)
 	if err != nil {
-		return nil, err
+		return document{}, err
 	}
 	var dns *dnsConfig
 	if tunOptions != nil {
 		var domainStrategy string
 		dns, domainStrategy, err = renderTUNServerResolution(config.Address, tunOptions.ServerResolution)
 		if err != nil {
-			return nil, err
+			return document{}, err
 		}
 		stream.SocketOptions = &socketOptions{
 			Interface: tunOptions.PhysicalInterface, DomainStrategy: domainStrategy,
@@ -206,11 +218,7 @@ func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOption
 			StreamSettings: stream,
 		}},
 	}
-	data, err := json.MarshalIndent(result, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("encode Xray configuration: %w", err)
-	}
-	return append(data, '\n'), nil
+	return result, nil
 }
 
 func renderTUNServerResolution(

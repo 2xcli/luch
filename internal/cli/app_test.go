@@ -62,6 +62,21 @@ type fakeRunner struct {
 
 type fakeCheckGuard struct{}
 
+type fakeCheckBatch struct {
+	runner   *fakeRunner
+	requests []application.ProbeRequest
+}
+
+func (b *fakeCheckBatch) Probe(ctx context.Context, index int) (application.ProbeMeasurement, error) {
+	return b.runner.Probe(ctx, b.requests[index])
+}
+
+func (*fakeCheckBatch) Close() error { return nil }
+
+func (r *fakeRunner) PrepareCheck(_ context.Context, requests []application.ProbeRequest) (application.CheckBatch, error) {
+	return &fakeCheckBatch{runner: r, requests: requests}, nil
+}
+
 func (fakeCheckGuard) Close() error { return nil }
 
 type fakeControl struct {

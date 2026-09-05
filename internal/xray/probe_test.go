@@ -12,9 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -394,6 +396,7 @@ func TestRuntimeProbeRealXrayVLESSHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertRealMixedBatch(t, runtime, executable, target.URL, endpoint, invalid, tcpOnlyEndpoint)
 	tcpOnlyCtx, cancelTCPOnly := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	_, err = runtime.Probe(tcpOnlyCtx, application.ProbeRequest{
 		Endpoint: tcpOnlyEndpoint, XrayPath: executable, TargetURL: target.URL,
@@ -437,6 +440,14 @@ func TestRuntimeProbeHelper(t *testing.T) {
 	}
 	arguments := argumentsAfterDoubleDash(os.Args)
 	if containsArgument(arguments, "-test") {
+		if os.Getenv("LUCH_PROBE_MODE") == "validation-hang" {
+			if err := os.WriteFile(os.Getenv("LUCH_PROBE_PID"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				time.Sleep(time.Hour)
+			}
+		}
 		return
 	}
 	if os.Getenv("HTTP_PROXY") != "" || os.Getenv("HTTPS_PROXY") != "" || os.Getenv("ALL_PROXY") != "" ||
@@ -463,25 +474,34 @@ func TestRuntimeProbeHelper(t *testing.T) {
 	if err := json.Unmarshal(data, &config); err != nil || len(config.Inbounds) == 0 {
 		t.Fatalf("decode synthetic Xray config: %v", err)
 	}
-	listener, err := net.Listen("tcp4", net.JoinHostPort(loopbackAddress, strconv.Itoa(config.Inbounds[0].Port)))
-	if err != nil {
-		t.Fatal(err)
+	if os.Getenv("LUCH_PROBE_MODE") == "ignore-term" {
+		signal.Ignore(syscall.SIGTERM)
 	}
-	defer listener.Close()
-	for {
-		connection, err := listener.Accept()
+	var group sync.WaitGroup
+	for _, inbound := range config.Inbounds {
+		listener, err := net.Listen("tcp4", net.JoinHostPort(loopbackAddress, strconv.Itoa(inbound.Port)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if os.Getenv("LUCH_PROBE_MODE") == "tcp-only" {
-			go func(connection net.Conn) {
-				defer connection.Close()
-				_, _ = io.Copy(io.Discard, connection)
-			}(connection)
-			continue
-		}
-		go handleSyntheticSOCKS(connection)
+		defer listener.Close()
+		group.Go(func() {
+			for {
+				connection, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				if os.Getenv("LUCH_PROBE_MODE") == "tcp-only" {
+					go func(connection net.Conn) {
+						defer connection.Close()
+						_, _ = io.Copy(io.Discard, connection)
+					}(connection)
+					continue
+				}
+				go handleSyntheticSOCKS(connection)
+			}
+		})
 	}
+	group.Wait()
 }
 
 func handleSyntheticSOCKS(connection net.Conn) {
@@ -615,6 +635,11 @@ func assertProbeCleanup(t *testing.T, runtimeDir, pidPath string) {
 	}
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("synthetic Xray process %d remained: %v", pid, err)
+	}
+	probePortsMu.Lock()
+	defer probePortsMu.Unlock()
+	if len(probePorts) != 0 {
+		t.Fatalf("check port reservations remained: %d", len(probePorts))
 	}
 }
 
