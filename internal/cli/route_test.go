@@ -45,7 +45,10 @@ func TestRouteCLIStoppedUsageAndReadOnlySummary(t *testing.T) {
 	if err := a.Run([]string{"route", "proxy"}); err == nil || ExitCode(err) != 1 {
 		t.Fatalf("proxy without selection: %v", err)
 	}
-	for _, args := range [][]string{{"route", "rules"}, {"route", "DIRECT"}, {"route", "direct", "extra"}} {
+	if err := a.Run([]string{"route", "rules"}); err == nil || ExitCode(err) != 1 {
+		t.Fatalf("rules without policy: %v", err)
+	}
+	for _, args := range [][]string{{"route", "invalid"}, {"route", "DIRECT"}, {"route", "direct", "extra"}} {
 		if err := a.Run(args); err == nil || ExitCode(err) != 2 {
 			t.Fatalf("usage %v: %v", args, err)
 		}

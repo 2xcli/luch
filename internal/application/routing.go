@@ -30,6 +30,14 @@ func (s *Service) targetWithSettings(ctx context.Context, settings Settings) (Ru
 	if !settings.Route.Valid() {
 		return RuntimeTarget{}, errors.New("unsupported route mode")
 	}
+	policy, err := settings.Policy.Normalize()
+	if err != nil {
+		return RuntimeTarget{}, err
+	}
+	settings.Policy = policy
+	if settings.Route == domain.RouteRules && policy == nil {
+		return RuntimeTarget{}, errors.New("rules routing requires a complete version-2 policy in config.json")
+	}
 	catalog, err := s.checkCatalog(ctx)
 	if err != nil {
 		return RuntimeTarget{}, err
@@ -38,10 +46,19 @@ func (s *Service) targetWithSettings(ctx context.Context, settings Settings) (Ru
 	if source, endpoint, ok := catalog.SelectedEndpoint(); ok {
 		target.Selection = Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID}
 		target.Endpoint = endpoint
-	} else if settings.Route == domain.RouteProxy {
+	} else if settings.NeedsProxy() {
 		return RuntimeTarget{}, errors.New("no endpoint selected; run luch list SOURCE and luch use SOURCE NUMBER")
 	}
 	return target, nil
+}
+
+func (s Settings) NeedsProxy() bool {
+	return s.Route.Effective() == domain.RouteProxy || s.Route == domain.RouteRules && s.Policy.UsesAction(domain.RouteProxy)
+}
+
+func (s Settings) MatchesActiveRoute(active *ActiveRuntime) bool {
+	return active != nil && !active.LegacyRouting && s.Route.Effective() == active.Route.Effective() &&
+		(s.Route != domain.RouteRules || s.Policy.Fingerprint() == active.PolicyFingerprint)
 }
 
 // Fingerprint is a private consistency token, never a credential or auth token.
@@ -57,7 +74,10 @@ func (t RuntimeTarget) EqualEffective(other RuntimeTarget) bool {
 		t.Settings.Route.Effective() != other.Settings.Route.Effective() {
 		return false
 	}
-	if t.Settings.Route.Effective() == domain.RouteDirect {
+	if t.Settings.Route == domain.RouteRules && t.Settings.Policy.Fingerprint() != other.Settings.Policy.Fingerprint() {
+		return false
+	}
+	if !t.Settings.NeedsProxy() {
 		return true
 	}
 	return t.Selection.Source == other.Selection.Source && t.Selection.EndpointID == other.Selection.EndpointID &&
@@ -86,7 +106,7 @@ func routeMutationAllowed(active *ActiveRuntime) error {
 
 func (s *Service) SetRoute(mode domain.RouteMode, control RouteControl) (result RouteResult, err error) {
 	if !mode.Valid() {
-		return result, errors.New("route must be direct or proxy")
+		return result, errors.New("route must be direct, proxy or rules")
 	}
 	if control == nil {
 		return result, errors.New("route runtime control is not configured")

@@ -15,10 +15,11 @@ import (
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/domain"
 )
 
 const (
-	controlProtocolVersion = 4
+	controlProtocolVersion = 5
 	maxControlMessage      = 4 << 10
 	controlReadTimeout     = statusOperationBudget + controlTransportSlack
 )
@@ -80,17 +81,25 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 	if err := decodeControl(connection, &response); err != nil {
 		return controlResponse{}, fmt.Errorf("read control response: %w", err)
 	}
-	if response.Version == 3 && request.Version == controlProtocolVersion && request.Command == "status" {
-		return c.callRequestContext(ctx, controlRequest{Version: 3, Command: "status"})
+	if (response.Version == 3 || response.Version == 4) && request.Version == controlProtocolVersion && request.Command == "status" {
+		return c.callRequestContext(ctx, controlRequest{Version: response.Version, Command: "status"})
 	}
-	legacy := response.Version == 3 && request.Version == 3 && (request.Command == "status" || request.Command == "stop")
+	legacy := (response.Version == 3 || response.Version == 4) && request.Version == response.Version && (request.Command == "status" || request.Command == "stop")
 	if response.Version != controlProtocolVersion && !legacy {
 		return controlResponse{}, fmt.Errorf("unsupported control protocol version %d", response.Version)
 	}
 	if response.Active != nil {
 		response.Active.LegacyRouting = legacy
+		if legacy {
+			response.Active.LegacyVersion = response.Version
+		}
 		if !legacy && (!response.Active.Route.Valid() || !response.Active.Mode.Valid()) {
 			return controlResponse{}, errors.New("unsupported active route mode")
+		}
+		if !legacy {
+			if err := validateActivePolicy(*response.Active); err != nil {
+				return controlResponse{}, err
+			}
 		}
 	}
 	if !response.OK {
@@ -100,6 +109,21 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 		return response, errors.New(response.Error)
 	}
 	return response, nil
+}
+
+func validateActivePolicy(active application.ActiveRuntime) error {
+	if active.Route != domain.RouteRules {
+		if active.RuleCount != 0 || active.DefaultRoute != "" || active.PolicyFingerprint != "" {
+			return errors.New("unexpected active policy summary")
+		}
+		return nil
+	}
+	hash, err := hex.DecodeString(active.PolicyFingerprint)
+	if active.Mode != application.RuntimeModeNormal || active.RuleCount < 0 || active.RuleCount > domain.MaxRoutingRules ||
+		!active.DefaultRoute.ActionValid() || err != nil || len(hash) != 32 || hex.EncodeToString(hash) != active.PolicyFingerprint {
+		return errors.New("invalid active policy summary")
+	}
+	return nil
 }
 
 // The private wire format is one bounded, newline-terminated JSON object.

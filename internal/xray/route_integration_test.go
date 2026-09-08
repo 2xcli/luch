@@ -144,22 +144,27 @@ func TestRealXrayRouteTCPHTTPUDPAndNoFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A live normal direct listener must not turn an endpoint check into direct.
-	target.Settings.Route = domain.RouteDirect
-	session, err = lease.StartTargetContext(context.Background(), target, true, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Stop(time.Second)
+	// Neither global direct nor an all-direct policy may redirect endpoint checks.
 	var checkHits atomic.Int32
 	https := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { checkHits.Add(1); w.WriteHeader(http.StatusNoContent) }))
 	defer https.Close()
 	runtime.probeTLSConfig = https.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-	defer cancel()
-	_, err = runtime.Probe(ctx, application.ProbeRequest{Endpoint: invalid, XrayPath: executable, TargetURL: https.URL})
-	if err == nil || checkHits.Load() != 0 {
-		t.Fatalf("endpoint check inherited direct: hits=%d err=%v", checkHits.Load(), err)
+	for _, mode := range []domain.RouteMode{domain.RouteDirect, domain.RouteRules} {
+		target.Settings.Route = mode
+		target.Settings.Policy = &domain.RoutingPolicy{Default: domain.RouteDirect, Rules: []domain.RoutingRule{}}
+		session, err = lease.StartTargetContext(context.Background(), target, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		_, err = runtime.Probe(ctx, application.ProbeRequest{Endpoint: invalid, XrayPath: executable, TargetURL: https.URL})
+		cancel()
+		if stopErr := session.Stop(time.Second); stopErr != nil {
+			t.Fatal(stopErr)
+		}
+		if err == nil || checkHits.Load() != 0 {
+			t.Fatalf("endpoint check inherited %s: hits=%d err=%v", mode, checkHits.Load(), err)
+		}
 	}
 }
 
@@ -192,6 +197,11 @@ func routeReceiver(t *testing.T, name string, hits *atomic.Int32) *httptest.Serv
 
 func routeUDP(t *testing.T, proxyAddress, target string) string {
 	t.Helper()
+	return routeUDPSequence(t, proxyAddress, []string{target})[0]
+}
+
+func routeUDPSequence(t *testing.T, proxyAddress string, targets []string) []string {
+	t.Helper()
 	control, err := net.DialTimeout("tcp4", proxyAddress, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -217,21 +227,51 @@ func routeUDP(t *testing.T, proxyAddress, target string) string {
 	}
 	defer udp.Close()
 	udp.SetDeadline(time.Now().Add(3 * time.Second))
-	host, rawPort, _ := net.SplitHostPort(target)
-	port, _ := strconv.Atoi(rawPort)
-	packet := append([]byte{0, 0, 0, 1}, net.ParseIP(host).To4()...)
-	packet = append(packet, byte(port>>8), byte(port))
-	packet = append(packet, []byte("hello")...)
-	if _, err := udp.Write(packet); err != nil {
-		t.Fatal(err)
+	results := make([]string, 0, len(targets))
+	for _, target := range targets {
+		host, rawPort, _ := net.SplitHostPort(target)
+		port, _ := strconv.Atoi(rawPort)
+		packet := []byte{0, 0, 0}
+		if ip := net.ParseIP(host); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				packet = append(packet, 1)
+				packet = append(packet, v4...)
+			} else {
+				packet = append(packet, 4)
+				packet = append(packet, ip.To16()...)
+			}
+		} else {
+			packet = append(packet, 3, byte(len(host)))
+			packet = append(packet, host...)
+		}
+		packet = append(packet, byte(port>>8), byte(port))
+		packet = append(packet, []byte("hello")...)
+		if _, err := udp.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, 1024)
+		n, err := udp.Read(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n < 4 {
+			t.Fatalf("bad UDP response: %v", buffer[:n])
+		}
+		header := 0
+		switch buffer[3] {
+		case 1:
+			header = 10
+		case 4:
+			header = 22
+		case 3:
+			if n >= 5 {
+				header = 7 + int(buffer[4])
+			}
+		}
+		if header == 0 || n < header {
+			t.Fatalf("bad UDP response: %v", buffer[:n])
+		}
+		results = append(results, string(buffer[header:n]))
 	}
-	buffer := make([]byte, 1024)
-	n, err := udp.Read(buffer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n < 10 || buffer[3] != 1 {
-		t.Fatalf("bad UDP response: %v", buffer[:n])
-	}
-	return string(buffer[10:n])
+	return results
 }

@@ -106,8 +106,8 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 			return err
 		}
 	}
-	if m.foreground && target.Settings.Route.Effective() == domain.RouteDirect {
-		if _, err := fmt.Fprintf(m.output, "Route: direct.\nStarting Xray on 127.0.0.1:%d.\n", target.Settings.Port); err != nil {
+	if m.foreground && target.Settings.Route.Effective() != domain.RouteProxy {
+		if _, err := fmt.Fprintf(m.output, "Route: %s.\nStarting Xray on 127.0.0.1:%d.\n", target.Settings.Route, target.Settings.Port); err != nil {
 			return err
 		}
 	} else if m.foreground {
@@ -679,7 +679,12 @@ func activeRuntime(target application.RuntimeTarget, mode application.RuntimeMod
 		Mode:       mode,
 		Health:     application.RuntimeHealthReady,
 	}
-	if active.Route == domain.RouteDirect {
+	if active.Route == domain.RouteRules {
+		active.RuleCount = len(target.Settings.Policy.Rules)
+		active.DefaultRoute = target.Settings.Policy.Default
+		active.PolicyFingerprint = target.Settings.Policy.Fingerprint()
+	}
+	if !target.Settings.NeedsProxy() {
 		active.Source, active.Server, active.EndpointID = "", "", ""
 	}
 	return active

@@ -83,6 +83,7 @@ type Settings struct {
 	XrayPath string
 	CheckURL string
 	Route    domain.RouteMode
+	Policy   *domain.RoutingPolicy
 }
 
 type RuntimeTarget struct {
@@ -96,6 +97,7 @@ type Status struct {
 	XrayPath     string
 	Selected     *Selection
 	Route        domain.RouteMode
+	Policy       *domain.RoutingPolicy
 }
 
 type SubscriptionResult struct {
@@ -240,7 +242,7 @@ func (s *Service) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	result := Status{ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath, Route: settings.Route.Effective()}
+	result := Status{ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath, Route: settings.Route.Effective(), Policy: settings.Policy}
 	if source, endpoint, ok := catalog.SelectedEndpoint(); ok {
 		selected := Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID}
 		result.Selected = &selected

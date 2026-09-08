@@ -3,6 +3,7 @@ package background
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -57,10 +58,8 @@ func TestRouteValidationFailureKeepsCurrentProcess(t *testing.T) {
 
 func TestRouteCandidateAndRestorationFailureStopsManager(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
+	writeFixturePolicy(t, f, domain.RouteRules, fixturePolicy("old.test", domain.RouteDirect))
 	control := NewController(f.paths, f.service, nil, nil)
-	if _, err := f.service.SetRoute(domain.RouteDirect, control); err != nil {
-		t.Fatal(err)
-	}
 	_, done := f.startManager(t)
 	if err := os.WriteFile(filepath.Join(f.paths.RuntimeDir, "fail-start"), []byte("fail"), 0o600); err != nil {
 		t.Fatal(err)
@@ -87,6 +86,7 @@ func TestRouteCandidateAndRestorationFailureStopsManager(t *testing.T) {
 
 func TestConcurrentRouteUseAndPortChangesRemainRecoverable(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
+	writeFixturePolicy(t, f, domain.RouteProxy, fixturePolicy("one.test", domain.RouteProxy))
 	control := NewController(f.paths, f.service, nil, nil)
 	if _, err := f.service.AddManual("two", testLink("two.example", "two")); err != nil {
 		t.Fatal(err)
@@ -99,10 +99,11 @@ func TestConcurrentRouteUseAndPortChangesRemainRecoverable(t *testing.T) {
 	newPort := freePort(t)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	errs := make(chan error, 4)
+	errs := make(chan error, 5)
 	for _, operation := range []func() error{
 		func() error { _, err := f.service.SetRoute(domain.RouteProxy, control); return err },
 		func() error { _, err := f.service.SetRoute(domain.RouteDirect, control); return err },
+		func() error { _, err := f.service.SetRoute(domain.RouteRules, control); return err },
 		func() error { _, err := f.service.UseAndApply("manual", 2, control); return err },
 		func() error { return f.settings.SetPort(newPort) },
 	} {
@@ -308,6 +309,12 @@ func TestActiveTUNRejectsRouteAndManualDirectReloadBeforeHelperWork(t *testing.T
 }
 
 func TestLegacyManagerAllowsStatusAndExplicitStopButRejectsRouteBeforeSave(t *testing.T) {
+	for _, version := range []int{3, 4} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) { testLegacyManager(t, version) })
+	}
+}
+
+func testLegacyManager(t *testing.T, version int) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	if err := os.MkdirAll(f.paths.RuntimeDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -327,12 +334,12 @@ func TestLegacyManagerAllowsStatusAndExplicitStopButRejectsRouteBeforeSave(t *te
 			}
 			var request controlRequest
 			_ = json.NewDecoder(conn).Decode(&request)
-			response := controlResponse{Version: 3}
-			if request.Version == 3 && request.Command == "status" {
+			response := controlResponse{Version: version}
+			if request.Version == version && request.Command == "status" {
 				response.OK = true
 				response.Active = &application.ActiveRuntime{Mode: application.RuntimeModeNormal, Port: 10808}
 			}
-			if request.Version == 3 && request.Command == "stop" {
+			if request.Version == version && request.Command == "stop" {
 				response.OK = true
 			}
 			if !response.OK {
@@ -372,9 +379,11 @@ func TestOldMutationsRejectedByNewManager(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	ready, done := f.startManager(t)
 	defer stopRouteFixture(t, f, done)
-	for _, command := range []string{"reload", "apply", "stop"} {
-		if _, err := f.client.callRequest(controlRequest{Version: 3, Command: command}); err == nil {
-			t.Fatalf("accepted old %s", command)
+	for _, version := range []int{3, 4, 6} {
+		for _, command := range []string{"reload", "apply", "route", "stop"} {
+			if _, err := f.client.callRequest(controlRequest{Version: version, Command: command}); err == nil {
+				t.Fatalf("accepted old %s", command)
+			}
 		}
 	}
 	response, err := f.client.call("status")

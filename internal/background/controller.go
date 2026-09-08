@@ -141,7 +141,7 @@ func (c *Controller) Stop() error {
 	}
 	version := controlProtocolVersion
 	if active.LegacyRouting {
-		version = 3
+		version = active.LegacyVersion
 	}
 	_, err = c.client().callRequest(controlRequest{Version: version, Command: "stop"})
 	if isNotRunning(err) {

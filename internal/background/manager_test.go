@@ -204,7 +204,7 @@ func TestBackgroundXrayHelper(t *testing.T) {
 			} `json:"streamSettings"`
 		} `json:"outbounds"`
 	}
-	if json.Unmarshal(data, &config) != nil || len(config.Inbounds) < 1 || len(config.Inbounds) > 2 || len(config.Outbounds) != 1 {
+	if json.Unmarshal(data, &config) != nil || len(config.Inbounds) < 1 || len(config.Inbounds) > 2 || len(config.Outbounds) < 1 || len(config.Outbounds) > 2 {
 		os.Exit(62)
 	}
 	if len(config.Inbounds) == 2 {

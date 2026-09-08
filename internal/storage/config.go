@@ -31,6 +31,7 @@ type Config struct {
 type RoutingConfig struct {
 	Version int              `json:"version"`
 	Mode    domain.RouteMode `json:"mode"`
+	*domain.RoutingPolicy
 }
 
 type ConfigStore struct {
@@ -105,10 +106,12 @@ func (s *ConfigStore) RuntimeSettings() (application.Settings, error) {
 
 func (c Config) settings() application.Settings {
 	mode := domain.RouteProxy
+	var policy *domain.RoutingPolicy
 	if c.Routing != nil {
 		mode = c.Routing.Mode
+		policy, _ = c.Routing.RoutingPolicy.Normalize() // Read/Validate established validity.
 	}
-	return application.Settings{Port: c.Port, XrayPath: c.XrayPath, CheckURL: c.CheckURL, Route: mode}
+	return application.Settings{Port: c.Port, XrayPath: c.XrayPath, CheckURL: c.CheckURL, Route: mode, Policy: policy}
 }
 
 func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(application.Settings) error) (application.Settings, error) {
@@ -122,14 +125,20 @@ func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(applica
 		return application.Settings{}, err
 	}
 	previous := config.settings()
-	config.Routing = &RoutingConfig{Version: 1, Mode: mode}
+	if mode == domain.RouteRules && (config.Routing == nil || config.Routing.Version != 2) {
+		return application.Settings{}, errors.New("rules routing requires a complete version-2 policy in config.json")
+	}
+	if config.Routing == nil {
+		config.Routing = &RoutingConfig{Version: 1}
+	}
+	config.Routing.Mode = mode
 	if err := config.Validate(); err != nil {
 		return application.Settings{}, err
 	}
 	if err := validate(config.settings()); err != nil {
 		return application.Settings{}, err
 	}
-	if mode == domain.RouteProxy {
+	if mode == domain.RouteProxy && config.Routing.Version == 1 {
 		config.Routing = nil
 	}
 	if previous.Route != mode {
@@ -169,6 +178,9 @@ func (s *ConfigStore) save(config Config) error {
 		return fmt.Errorf("encode config: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > 64<<10 {
+		return errors.New("encoded config exceeds 64 KiB; reduce routing rules before saving")
+	}
 	if err := writeAtomic(s.path, data, 0o600); err != nil {
 		return fmt.Errorf("save config: %w", err)
 	}
@@ -176,8 +188,10 @@ func (s *ConfigStore) save(config Config) error {
 }
 
 func (c Config) Validate() error {
-	if c.Routing != nil && (c.Routing.Version != 1 || !c.Routing.Mode.Valid()) {
-		return errors.New("config routing requires version 1 and mode direct or proxy")
+	if c.Routing != nil {
+		if err := c.Routing.Validate(); err != nil {
+			return err
+		}
 	}
 	if c.Port < 1 || c.Port > 65535 {
 		return errors.New("config port must be between 1 and 65535")

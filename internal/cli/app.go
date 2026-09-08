@@ -235,6 +235,10 @@ func (a *App) use(sourceName string, number int) error {
 		return applyErr
 	}
 	if !result.ManagerRunning {
+		if settings, err := a.service.Settings(); err == nil && settings.Route == domain.RouteRules {
+			_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Saved route remains rules; Luch remains stopped.\n", selected.Source, selected.Name)
+			return errors.Join(applyErr, err)
+		}
 		if settings, err := a.service.Settings(); err == nil && settings.Route == domain.RouteDirect {
 			_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy routing. Saved route remains direct; Luch remains stopped.\n", selected.Source, selected.Name)
 			return errors.Join(applyErr, err)
@@ -249,6 +253,10 @@ func (a *App) use(sourceName string, number int) error {
 			return err
 		}
 		if result.Active != nil {
+			if result.Active.Route == domain.RouteRules && result.Active.EndpointID == "" {
+				_, err := fmt.Fprintln(a.out, "Active route remains rules; the active policy uses no proxy server.")
+				return errors.Join(applyErr, err)
+			}
 			if result.Active.Route == domain.RouteDirect {
 				_, err := fmt.Fprintln(a.out, "Active route remains direct; the selected server is saved for proxy routing.")
 				return errors.Join(applyErr, err)
@@ -261,6 +269,10 @@ func (a *App) use(sourceName string, number int) error {
 	}
 	if result.Active != nil && result.Active.Route == domain.RouteDirect {
 		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy routing. Active route remains direct.\n", selected.Source, selected.Name)
+		return err
+	}
+	if result.Active != nil && result.Active.Route == domain.RouteRules {
+		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Active route remains rules.\n", selected.Source, selected.Name)
 		return err
 	}
 	_, err := fmt.Fprintf(a.out, "Selected and applied [%s] %s.\n", selected.Source, selected.Name)
@@ -285,7 +297,7 @@ func (a *App) status() error {
 		_, writeErr := fmt.Fprintf(a.out, "Configured route: %s\nActive route: unknown\n", configured.Route)
 		return errors.Join(err, writeErr)
 	}
-	if err := a.printRouteSummary(configured.Route, active); err != nil {
+	if err := a.printRouteSummary(application.Settings{Route: configured.Route, Policy: configured.Policy}, active); err != nil {
 		return err
 	}
 	if active == nil {
@@ -302,7 +314,7 @@ func (a *App) status() error {
 	if active.Mode == application.RuntimeModeTUN {
 		return a.tunStatus(configured, selected, active)
 	}
-	if active.Route == domain.RouteDirect {
+	if active.Route == domain.RouteDirect || active.Route == domain.RouteRules && active.EndpointID == "" {
 		_, err := fmt.Fprintf(a.out, "Luch: running\nActive server: none (direct)\nSelected server: %s\nActive proxy: 127.0.0.1:%d\nConfigured proxy: %s\nActive Xray: %s\nConfigured Xray: %s\n", selected, active.Port, configured.ProxyAddress, active.XrayPath, configured.XrayPath)
 		return err
 	}
@@ -388,8 +400,8 @@ func (a *App) run() error {
 	if err != nil {
 		return err
 	}
-	if settings.Route == domain.RouteDirect {
-		if _, err := fmt.Fprintln(a.out, "Route: direct."); err != nil {
+	if settings.Route == domain.RouteDirect || settings.Route == domain.RouteRules {
+		if _, err := fmt.Fprintf(a.out, "Route: %s.\n", settings.Route); err != nil {
 			return err
 		}
 		return a.service.Run(nil)
@@ -428,6 +440,10 @@ func (a *App) start(mode application.RuntimeMode) error {
 			"Luch: running\nMode: TUN\nActive server: [%s] %s\nLocal proxy: 127.0.0.1:%d\nTUN interface: %s\nIPv4 TUN routes (main table): %s\nIPv6 TUN routes (main table): %s\nSystem DNS: %s\n",
 			active.Source, active.Server, active.Port, active.TUNInterface,
 			ipv4, ipv6, dns)
+		return err
+	}
+	if active.Route == domain.RouteRules {
+		_, err := fmt.Fprintf(a.out, "Started rules on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
 		return err
 	}
 	if active.Route == domain.RouteDirect {
@@ -520,6 +536,10 @@ func (a *App) reload() error {
 	}
 	active, err := a.control.Reload()
 	if err != nil {
+		return err
+	}
+	if active.Route == domain.RouteRules {
+		_, err := fmt.Fprintf(a.out, "Reloaded rules on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
 		return err
 	}
 	if active.Route == domain.RouteDirect {
@@ -763,7 +783,8 @@ Available commands:
   luch start --tun          start explicit TUN mode in the background
   luch stop                 stop the running Luch manager
   luch reload               apply selected server and runtime settings
-  luch route [direct|proxy]  show or switch the saved egress mode
+  luch route [direct|proxy|rules]  show or switch the saved routing mode
+                              edit rules in the optional config.json
   luch logs                 show bounded lifecycle diagnostics
   luch check                test the selected server through Xray and HTTPS
   luch check SOURCE         test every server in a source
