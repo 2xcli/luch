@@ -22,6 +22,9 @@ func lifecycleBudget(mode application.RuntimeMode) time.Duration {
 }
 
 func requestBudget(command string, mode application.RuntimeMode) time.Duration {
+	if command == "route" {
+		return normalOperationBudget
+	}
 	if command == "status" {
 		return statusOperationBudget
 	}
@@ -29,6 +32,9 @@ func requestBudget(command string, mode application.RuntimeMode) time.Duration {
 }
 
 func clientBudget(command string) time.Duration {
+	if command == "route" {
+		return normalOperationBudget + controlTransportSlack
+	}
 	if command == "status" {
 		return statusOperationBudget + controlTransportSlack
 	}

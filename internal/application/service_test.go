@@ -420,3 +420,7 @@ func TestCheckBatchFailureAndCleanupFailureReturnNonzero(t *testing.T) {
 		})
 	}
 }
+
+func (r *recordingRuntime) RunTarget(target application.RuntimeTarget) error {
+	return r.Run(target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
+}

@@ -1,6 +1,9 @@
 package application
 
-import "time"
+import (
+	"luch/internal/domain"
+	"time"
+)
 
 type RuntimeMode string
 
@@ -58,18 +61,20 @@ type StoppedTUNStatus struct {
 // ActiveRuntime is the safe, credential-free snapshot exposed by the private
 // local control protocol.
 type ActiveRuntime struct {
-	Source       string        `json:"source"`
-	Server       string        `json:"server"`
-	EndpointID   string        `json:"endpoint_id"`
-	Port         int           `json:"port"`
-	XrayPath     string        `json:"xray_path"`
-	StartedAt    time.Time     `json:"started_at"`
-	Mode         RuntimeMode   `json:"mode"`
-	Health       RuntimeHealth `json:"health"`
-	TUNInterface string        `json:"tun_interface,omitempty"`
-	IPv4Routing  RoutingState  `json:"ipv4_routing,omitempty"`
-	IPv6Routing  RoutingState  `json:"ipv6_routing,omitempty"`
-	DNSPolicy    DNSPolicy     `json:"dns_policy,omitempty"`
+	Route         domain.RouteMode `json:"route,omitempty"`
+	LegacyRouting bool             `json:"-"`
+	Source        string           `json:"source"`
+	Server        string           `json:"server"`
+	EndpointID    string           `json:"endpoint_id"`
+	Port          int              `json:"port"`
+	XrayPath      string           `json:"xray_path"`
+	StartedAt     time.Time        `json:"started_at"`
+	Mode          RuntimeMode      `json:"mode"`
+	Health        RuntimeHealth    `json:"health"`
+	TUNInterface  string           `json:"tun_interface,omitempty"`
+	IPv4Routing   RoutingState     `json:"ipv4_routing,omitempty"`
+	IPv6Routing   RoutingState     `json:"ipv6_routing,omitempty"`
+	DNSPolicy     DNSPolicy        `json:"dns_policy,omitempty"`
 }
 
 type RuntimeControl interface {

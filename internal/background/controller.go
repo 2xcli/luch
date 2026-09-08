@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/runtimeguard"
 	"luch/internal/storage"
 	"luch/internal/tun"
 	"luch/internal/xray"
@@ -131,7 +132,18 @@ func (c *Controller) Start(mode application.RuntimeMode) (application.ActiveRunt
 }
 
 func (c *Controller) Stop() error {
-	_, err := c.client().call("stop")
+	active, err := c.Active()
+	if err != nil {
+		return err
+	}
+	if active == nil {
+		return errors.New("Luch is not running")
+	}
+	version := controlProtocolVersion
+	if active.LegacyRouting {
+		version = 3
+	}
+	_, err = c.client().callRequest(controlRequest{Version: version, Command: "stop"})
 	if isNotRunning(err) {
 		return errors.New("Luch is not running")
 	}
@@ -139,6 +151,13 @@ func (c *Controller) Stop() error {
 }
 
 func (c *Controller) Reload() (application.ActiveRuntime, error) {
+	active, err := c.Active()
+	if err != nil {
+		return application.ActiveRuntime{}, err
+	}
+	if active != nil && active.LegacyRouting {
+		return application.ActiveRuntime{}, errors.New("running Luch uses an older control protocol; explicitly stop it and start the new binary before reloading")
+	}
 	response, err := c.client().call("reload")
 	if isNotRunning(err) {
 		return application.ActiveRuntime{}, errors.New("Luch is not running")
@@ -153,9 +172,28 @@ func (c *Controller) Reload() (application.ActiveRuntime, error) {
 }
 
 func (c *Controller) ApplySelection(expectedEndpointID string) (*application.ActiveRuntime, error) {
-	response, err := c.client().applySelection(expectedEndpointID)
+	target, err := c.service.RuntimeTargetExpected(expectedEndpointID)
+	if err != nil {
+		return nil, err
+	}
+	response, err := c.client().applySelection(expectedEndpointID, target.Fingerprint())
 	if isNotRunning(err) {
 		return nil, errors.New("Luch stopped before the selected server could be applied")
+	}
+	return response.Active, err
+}
+
+func (c *Controller) AcquireRouteGuard() (application.CheckGuard, error) {
+	if err := os.MkdirAll(c.paths.RuntimeDir, 0o700); err != nil {
+		return nil, err
+	}
+	return runtimeguard.AcquireRoute(c.paths.RuntimeDir)
+}
+
+func (c *Controller) ApplyRoute(expectedTarget string) (*application.ActiveRuntime, error) {
+	response, err := c.client().callRequest(controlRequest{Version: controlProtocolVersion, Command: "route", ExpectedTarget: expectedTarget})
+	if isNotRunning(err) {
+		return nil, errors.New("Luch stopped before route could be applied")
 	}
 	return response.Active, err
 }

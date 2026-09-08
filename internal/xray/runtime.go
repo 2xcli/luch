@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"luch/internal/application"
 	"luch/internal/domain"
 )
 
@@ -103,6 +104,11 @@ func NewRuntime(runtimeDir, configPath string, stdout, stderr io.Writer) *Runtim
 }
 
 func (r *Runtime) Run(endpoint domain.Endpoint, localPort int, configuredPath string) error {
+	return r.RunTarget(application.RuntimeTarget{Endpoint: endpoint, Settings: application.Settings{Port: localPort, XrayPath: configuredPath}})
+}
+
+func (r *Runtime) RunTarget(target application.RuntimeTarget) error {
+	localPort := target.Settings.Port
 	lease, err := r.Acquire()
 	if err != nil {
 		return err
@@ -111,7 +117,7 @@ func (r *Runtime) Run(endpoint domain.Endpoint, localPort int, configuredPath st
 	if _, err := fmt.Fprintf(r.output(), "Starting Xray on %s:%d.\n", loopbackAddress, localPort); err != nil {
 		return fmt.Errorf("write startup message: %w", err)
 	}
-	session, err := lease.Start(endpoint, localPort, configuredPath, false)
+	session, err := lease.StartTargetContext(context.Background(), target, false, true)
 	if err != nil {
 		return err
 	}
@@ -137,7 +143,7 @@ func (l *Lease) StartContext(
 	configuredPath string,
 	quietValidation bool,
 ) (*Session, error) {
-	return l.start(ctx, endpoint, localPort, configuredPath, quietValidation, true)
+	return l.StartTargetContext(ctx, application.RuntimeTarget{Endpoint: endpoint, Settings: application.Settings{Port: localPort, XrayPath: configuredPath}}, quietValidation, true)
 }
 
 // StartValidated starts a candidate already checked through ValidateCandidate.
@@ -153,7 +159,7 @@ func (l *Lease) StartValidatedContext(
 	localPort int,
 	configuredPath string,
 ) (*Session, error) {
-	return l.start(ctx, endpoint, localPort, configuredPath, true, false)
+	return l.StartTargetContext(ctx, application.RuntimeTarget{Endpoint: endpoint, Settings: application.Settings{Port: localPort, XrayPath: configuredPath}}, true, false)
 }
 
 // ValidateTUNCandidate validates a TUN candidate without opening a TUN device
@@ -363,13 +369,10 @@ func (l *Lease) StartTUNContext(
 	return session, nil
 }
 
-func (l *Lease) start(
-	ctx context.Context,
-	endpoint domain.Endpoint,
-	localPort int,
-	configuredPath string,
-	quietValidation, validate bool,
+func (l *Lease) StartTargetContext(
+	ctx context.Context, target application.RuntimeTarget, quietValidation, validate bool,
 ) (*Session, error) {
+	localPort, configuredPath := target.Settings.Port, target.Settings.XrayPath
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -382,7 +385,7 @@ func (l *Lease) start(
 		return nil, errors.New("Xray session is already active")
 	}
 	r := l.runtime
-	data, err := Render(endpoint, localPort)
+	data, err := RenderTarget(target)
 	if err != nil {
 		return nil, err
 	}
@@ -442,6 +445,11 @@ func (l *Lease) ValidateCandidateContext(
 	configuredPath string,
 	activePort int,
 ) error {
+	return l.ValidateTargetContext(ctx, application.RuntimeTarget{Endpoint: endpoint, Settings: application.Settings{Port: localPort, XrayPath: configuredPath}}, activePort)
+}
+
+func (l *Lease) ValidateTargetContext(ctx context.Context, target application.RuntimeTarget, activePort int) error {
+	localPort, configuredPath := target.Settings.Port, target.Settings.XrayPath
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -452,7 +460,7 @@ func (l *Lease) ValidateCandidateContext(
 	}
 	l.mu.Unlock()
 	r := l.runtime
-	data, err := Render(endpoint, localPort)
+	data, err := RenderTarget(target)
 	if err != nil {
 		return err
 	}

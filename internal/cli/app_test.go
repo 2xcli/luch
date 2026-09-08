@@ -859,3 +859,7 @@ func TestControlledStatusShowsConfiguredSelectionAndXrayDifferences(t *testing.T
 		}
 	}
 }
+
+func (r *fakeRunner) RunTarget(target application.RuntimeTarget) error {
+	return r.Run(target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
+}

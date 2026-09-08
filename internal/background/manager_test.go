@@ -222,6 +222,9 @@ func TestBackgroundXrayHelper(t *testing.T) {
 	if config.Outbounds[0].Settings.Address == "fail.example" {
 		os.Exit(42)
 	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(configPath), "fail-start")); err == nil {
+		os.Exit(42)
+	}
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", config.Inbounds[0].Port))
 	if err != nil {
 		os.Exit(63)
@@ -454,12 +457,12 @@ func TestManagerApplyRejectsMismatchedExpectedSelectionAndThenAppliesMatch(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := fixture.client.applySelection("00112233445566778899aabbccddeeff")
+	response, err := fixture.client.applySelection("00112233445566778899aabbccddeeff", fixtureFingerprint(t, fixture))
 	if err == nil || !strings.Contains(err.Error(), "selected server changed") ||
 		response.Active == nil || response.Active.Server != "one" {
 		t.Fatalf("mismatched apply response=%+v error=%v", response, err)
 	}
-	response, err = fixture.client.applySelection(selected.EndpointID)
+	response, err = fixture.client.applySelection(selected.EndpointID, fixtureFingerprint(t, fixture))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +523,7 @@ func TestTUNManagerApplyPreservesMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := fixture.client.applySelection(selected.EndpointID)
+	response, err := fixture.client.applySelection(selected.EndpointID, fixtureFingerprint(t, fixture))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1035,4 +1038,13 @@ func portAccepts(port int) bool {
 	}
 	_ = connection.Close()
 	return true
+}
+
+func fixtureFingerprint(t *testing.T, f *backgroundFixture) string {
+	t.Helper()
+	target, err := f.service.RuntimeTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target.Fingerprint()
 }

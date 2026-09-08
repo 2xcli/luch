@@ -20,8 +20,12 @@ func AcquireCheck(directory string) (*Lock, error) {
 	return acquire(directory, syscall.LOCK_SH, "TUN mode is starting or active")
 }
 
+func AcquireRoute(directory string) (*Lock, error) {
+	return acquire(directory, syscall.LOCK_SH, "TUN mode is starting or active; stop TUN before changing route")
+}
+
 func AcquireTUN(directory string) (*Lock, error) {
-	return acquire(directory, syscall.LOCK_EX, "server checks are active")
+	return acquire(directory, syscall.LOCK_EX, "server checks are active or a route update is in progress")
 }
 
 func acquire(directory string, mode int, conflict string) (*Lock, error) {

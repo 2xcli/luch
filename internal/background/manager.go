@@ -101,7 +101,16 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 		_ = m.log.event("manager_start_failed", "error", err.Error())
 		return err
 	}
-	if m.foreground {
+	if mode == application.RuntimeModeTUN {
+		if err := target.ValidateTUN(); err != nil {
+			return err
+		}
+	}
+	if m.foreground && target.Settings.Route.Effective() == domain.RouteDirect {
+		if _, err := fmt.Fprintf(m.output, "Route: direct.\nStarting Xray on 127.0.0.1:%d.\n", target.Settings.Port); err != nil {
+			return err
+		}
+	} else if m.foreground {
 		if _, err := fmt.Fprintf(m.output, "Selected [%s] %s.\nStarting Xray on 127.0.0.1:%d.\n",
 			target.Selection.Source, target.Selection.Name, target.Settings.Port); err != nil {
 			return fmt.Errorf("write foreground startup message: %w", err)
@@ -155,10 +164,10 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 			switch request.Command {
 			case "status":
 				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
-			case "reload", "apply":
+			case "reload", "apply", "route":
 				ctx, cancel := operationContext(request.Command, mode)
 				newSession, newTarget, newActive, reloadErr, fatal := m.reload(
-					ctx, lease, session, target, active, request.ExpectedEndpointID,
+					ctx, lease, session, target, active, request.ExpectedEndpointID, request.ExpectedTarget,
 				)
 				cancel()
 				session, target, active = newSession, newTarget, newActive
@@ -281,7 +290,7 @@ func (m *manager) serveTUN(
 			case "reload", "apply":
 				ctx, cancel := operationContext(request.Command, application.RuntimeModeTUN)
 				newTransaction, newSession, newTarget, newActive, reloadErr, fatal := m.reloadTUN(
-					ctx, lease, transaction, session, target, active, request.ExpectedEndpointID,
+					ctx, lease, transaction, session, target, active, request.ExpectedEndpointID, request.ExpectedTarget,
 				)
 				cancel()
 				transaction, session, target, active = newTransaction, newSession, newTarget, newActive
@@ -350,6 +359,9 @@ func (m *manager) startTUNTarget(
 	target application.RuntimeTarget,
 	signals <-chan os.Signal,
 ) (*tunTransaction, *xray.Session, error) {
+	if err := target.ValidateTUN(); err != nil {
+		return nil, nil, err
+	}
 	var session *xray.Session
 	var renderOptions xray.TUNRenderOptions
 	transaction, err := startTUNTransaction(
@@ -451,8 +463,9 @@ func (m *manager) reloadTUN(
 	currentTarget application.RuntimeTarget,
 	currentActive application.ActiveRuntime,
 	expectedEndpointID string,
+	expectedTargets ...string,
 ) (*tunTransaction, *xray.Session, application.RuntimeTarget, application.ActiveRuntime, error, bool) {
-	candidate, err := m.runtimeTarget(expectedEndpointID)
+	candidate, err := m.runtimeTarget(ctx, expectedEndpointID, expectedTargets...)
 	if err != nil {
 		_ = m.log.event("reload_rejected", "mode", "tun", "error", err.Error())
 		return currentTransaction, currentSession, currentTarget, currentActive, err, false
@@ -576,9 +589,9 @@ func (m *manager) startTarget(
 		err     error
 	)
 	if validated {
-		session, err = lease.StartValidatedContext(ctx, target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
+		session, err = lease.StartTargetContext(ctx, target, true, false)
 	} else {
-		session, err = lease.StartContext(ctx, target.Endpoint, target.Settings.Port, target.Settings.XrayPath, !m.foreground)
+		session, err = lease.StartTargetContext(ctx, target, !m.foreground, true)
 	}
 	if err != nil {
 		return nil, err
@@ -597,8 +610,9 @@ func (m *manager) reload(
 	currentTarget application.RuntimeTarget,
 	currentActive application.ActiveRuntime,
 	expectedEndpointID string,
+	expectedTargets ...string,
 ) (*xray.Session, application.RuntimeTarget, application.ActiveRuntime, error, bool) {
-	candidate, err := m.runtimeTarget(expectedEndpointID)
+	candidate, err := m.runtimeTarget(ctx, expectedEndpointID, expectedTargets...)
 	if err != nil {
 		_ = m.log.event("reload_rejected", "error", err.Error())
 		return currentSession, currentTarget, currentActive, err, false
@@ -607,13 +621,7 @@ func (m *manager) reload(
 		_ = m.log.event("reload_unchanged")
 		return currentSession, currentTarget, currentActive, nil, false
 	}
-	if err := lease.ValidateCandidateContext(
-		ctx,
-		candidate.Endpoint,
-		candidate.Settings.Port,
-		candidate.Settings.XrayPath,
-		currentTarget.Settings.Port,
-	); err != nil {
+	if err := lease.ValidateTargetContext(ctx, candidate, currentTarget.Settings.Port); err != nil {
 		_ = m.log.event("reload_rejected", "error", err.Error())
 		return currentSession, currentTarget, currentActive, err, false
 	}
@@ -638,23 +646,30 @@ func (m *manager) reload(
 	return nil, currentTarget, currentActive, combined, true
 }
 
-func (m *manager) runtimeTarget(expectedEndpointID string) (application.RuntimeTarget, error) {
-	if expectedEndpointID == "" {
-		return m.service.RuntimeTarget()
+func (m *manager) runtimeTarget(ctx context.Context, expectedEndpointID string, expectedTargets ...string) (application.RuntimeTarget, error) {
+	target, err := m.service.RuntimeTargetContext(ctx)
+	if err != nil {
+		return application.RuntimeTarget{}, err
 	}
-	return m.service.RuntimeTargetExpected(expectedEndpointID)
+	if expectedEndpointID != "" && target.Selection.EndpointID != expectedEndpointID {
+		return application.RuntimeTarget{}, errors.New("selected server changed before runtime apply; retry luch use")
+	}
+	if len(expectedTargets) > 0 && expectedTargets[0] != "" && target.Fingerprint() != expectedTargets[0] {
+		return application.RuntimeTarget{}, errors.New("saved runtime target changed before apply; retry command")
+	}
+	if m.runtimeMode() == application.RuntimeModeTUN {
+		if err := target.ValidateTUN(); err != nil {
+			return application.RuntimeTarget{}, err
+		}
+	}
+	return target, nil
 }
 
-func targetsEqual(left, right application.RuntimeTarget) bool {
-	return left.Selection.Source == right.Selection.Source &&
-		left.Selection.EndpointID == right.Selection.EndpointID &&
-		left.Endpoint.Link == right.Endpoint.Link &&
-		left.Settings.Port == right.Settings.Port &&
-		left.Settings.XrayPath == right.Settings.XrayPath
-}
+func targetsEqual(left, right application.RuntimeTarget) bool { return left.EqualEffective(right) }
 
 func activeRuntime(target application.RuntimeTarget, mode application.RuntimeMode) application.ActiveRuntime {
-	return application.ActiveRuntime{
+	active := application.ActiveRuntime{
+		Route:      target.Settings.Route.Effective(),
 		Source:     target.Selection.Source,
 		Server:     target.Selection.Name,
 		EndpointID: target.Selection.EndpointID,
@@ -664,6 +679,10 @@ func activeRuntime(target application.RuntimeTarget, mode application.RuntimeMod
 		Mode:       mode,
 		Health:     application.RuntimeHealthReady,
 	}
+	if active.Route == domain.RouteDirect {
+		active.Source, active.Server, active.EndpointID = "", "", ""
+	}
+	return active
 }
 
 func activeTUNRuntime(target application.RuntimeTarget, plan tun.Plan) application.ActiveRuntime {
@@ -784,10 +803,8 @@ func readControlRequest(connection net.Conn) (controlRequest, error) {
 	if err := connection.SetDeadline(time.Now().Add(controlReadTimeout)); err != nil {
 		return controlRequest{}, fmt.Errorf("set control deadline: %w", err)
 	}
-	decoder := json.NewDecoder(io.LimitReader(connection, maxControlMessage))
-	decoder.DisallowUnknownFields()
 	var request controlRequest
-	if err := decoder.Decode(&request); err != nil {
+	if err := decodeControl(connection, &request); err != nil {
 		return controlRequest{}, fmt.Errorf("decode control request: %w", err)
 	}
 	if request.Version != controlProtocolVersion {

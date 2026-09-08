@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"luch/internal/application"
+	"luch/internal/domain"
 )
 
 const (
@@ -18,9 +22,15 @@ const (
 )
 
 type Config struct {
-	Port     int    `json:"port"`
-	XrayPath string `json:"xray_path"`
-	CheckURL string `json:"check_url,omitempty"`
+	Port     int            `json:"port"`
+	XrayPath string         `json:"xray_path"`
+	CheckURL string         `json:"check_url,omitempty"`
+	Routing  *RoutingConfig `json:"routing,omitempty"`
+}
+
+type RoutingConfig struct {
+	Version int              `json:"version"`
+	Mode    domain.RouteMode `json:"mode"`
 }
 
 type ConfigStore struct {
@@ -46,7 +56,24 @@ func LoadConfig(path string) (Config, error) {
 	}
 	defer file.Close()
 
-	decoder := json.NewDecoder(io.LimitReader(file, 64<<10))
+	data, err := io.ReadAll(io.LimitReader(file, (64<<10)+1))
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	if len(data) > 64<<10 {
+		return Config{}, errors.New("config exceeds 64 KiB")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return Config{}, errors.New("decode config: invalid JSON object")
+	}
+	if fields == nil {
+		return Config{}, errors.New("config must be a JSON object")
+	}
+	if raw, ok := fields["routing"]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return Config{}, errors.New("config routing must not be null")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
@@ -68,15 +95,57 @@ func (s *ConfigStore) Read() (Config, error) {
 	return LoadConfig(s.path)
 }
 
-func (s *ConfigStore) RuntimeSettings() (int, string, string, error) {
+func (s *ConfigStore) RuntimeSettings() (application.Settings, error) {
 	config, err := s.Read()
 	if err != nil {
-		return 0, "", "", err
+		return application.Settings{}, err
 	}
-	return config.Port, config.XrayPath, config.CheckURL, nil
+	return config.settings(), nil
+}
+
+func (c Config) settings() application.Settings {
+	mode := domain.RouteProxy
+	if c.Routing != nil {
+		mode = c.Routing.Mode
+	}
+	return application.Settings{Port: c.Port, XrayPath: c.XrayPath, CheckURL: c.CheckURL, Route: mode}
+}
+
+func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(application.Settings) error) (application.Settings, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return application.Settings{}, err
+	}
+	defer unlock()
+	config, err := s.Read()
+	if err != nil {
+		return application.Settings{}, err
+	}
+	previous := config.settings()
+	config.Routing = &RoutingConfig{Version: 1, Mode: mode}
+	if err := config.Validate(); err != nil {
+		return application.Settings{}, err
+	}
+	if err := validate(config.settings()); err != nil {
+		return application.Settings{}, err
+	}
+	if mode == domain.RouteProxy {
+		config.Routing = nil
+	}
+	if previous.Route != mode {
+		if err := s.save(config); err != nil {
+			return application.Settings{}, err
+		}
+	}
+	return config.settings(), nil
 }
 
 func (s *ConfigStore) SetPort(port int) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	config, err := s.Read()
 	if err != nil {
 		return err
@@ -85,6 +154,10 @@ func (s *ConfigStore) SetPort(port int) error {
 	if err := config.Validate(); err != nil {
 		return err
 	}
+	return s.save(config)
+}
+
+func (s *ConfigStore) save(config Config) error {
 	persisted := config
 	// Keep the new default absent on disk so an older strict reader can still
 	// open configs written only by `luch config set port`.
@@ -103,6 +176,9 @@ func (s *ConfigStore) SetPort(port int) error {
 }
 
 func (c Config) Validate() error {
+	if c.Routing != nil && (c.Routing.Version != 1 || !c.Routing.Mode.Valid()) {
+		return errors.New("config routing requires version 1 and mode direct or proxy")
+	}
 	if c.Port < 1 || c.Port > 65535 {
 		return errors.New("config port must be between 1 and 65535")
 	}

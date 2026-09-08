@@ -1,6 +1,8 @@
 package background
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +18,7 @@ import (
 )
 
 const (
-	controlProtocolVersion = 3
+	controlProtocolVersion = 4
 	maxControlMessage      = 4 << 10
 	controlReadTimeout     = statusOperationBudget + controlTransportSlack
 )
@@ -25,6 +27,7 @@ type controlRequest struct {
 	Version            int    `json:"version"`
 	Command            string `json:"command"`
 	ExpectedEndpointID string `json:"expected_endpoint_id,omitempty"`
+	ExpectedTarget     string `json:"expected_target,omitempty"`
 }
 
 type controlResponse struct {
@@ -42,9 +45,9 @@ func (c client) call(command string) (controlResponse, error) {
 	return c.callRequest(controlRequest{Version: controlProtocolVersion, Command: command})
 }
 
-func (c client) applySelection(expectedEndpointID string) (controlResponse, error) {
+func (c client) applySelection(expectedEndpointID, expectedTarget string) (controlResponse, error) {
 	return c.callRequest(controlRequest{
-		Version: controlProtocolVersion, Command: "apply", ExpectedEndpointID: expectedEndpointID,
+		Version: controlProtocolVersion, Command: "apply", ExpectedEndpointID: expectedEndpointID, ExpectedTarget: expectedTarget,
 	})
 }
 
@@ -54,6 +57,8 @@ func (c client) callRequest(request controlRequest) (controlResponse, error) {
 
 func (c client) callRequestContext(ctx context.Context, request controlRequest) (controlResponse, error) {
 	budget := clientBudget(request.Command)
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	connection, err := (&net.Dialer{Timeout: controlReadTimeout}).DialContext(ctx, "unix", c.socketPath)
 	if err != nil {
 		return controlResponse{}, err
@@ -72,13 +77,21 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 		return controlResponse{}, fmt.Errorf("write control request: %w", err)
 	}
 	var response controlResponse
-	decoder := json.NewDecoder(io.LimitReader(connection, maxControlMessage))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&response); err != nil {
+	if err := decodeControl(connection, &response); err != nil {
 		return controlResponse{}, fmt.Errorf("read control response: %w", err)
 	}
-	if response.Version != controlProtocolVersion {
+	if response.Version == 3 && request.Version == controlProtocolVersion && request.Command == "status" {
+		return c.callRequestContext(ctx, controlRequest{Version: 3, Command: "status"})
+	}
+	legacy := response.Version == 3 && request.Version == 3 && (request.Command == "status" || request.Command == "stop")
+	if response.Version != controlProtocolVersion && !legacy {
 		return controlResponse{}, fmt.Errorf("unsupported control protocol version %d", response.Version)
+	}
+	if response.Active != nil {
+		response.Active.LegacyRouting = legacy
+		if !legacy && (!response.Active.Route.Valid() || !response.Active.Mode.Valid()) {
+			return controlResponse{}, errors.New("unsupported active route mode")
+		}
 	}
 	if !response.OK {
 		if response.Error == "" {
@@ -89,17 +102,47 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 	return response, nil
 }
 
+// The private wire format is one bounded, newline-terminated JSON object.
+// Read the entire frame so a valid JSON prefix cannot hide excess input.
+func decodeControl(reader io.Reader, value any) error {
+	frame, err := bufio.NewReader(io.LimitReader(reader, maxControlMessage+1)).ReadBytes('\n')
+	if len(frame) > maxControlMessage {
+		return errors.New("control message exceeds 4 KiB")
+	}
+	if err != nil {
+		return fmt.Errorf("read control message: %w", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(frame))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("control message must contain one JSON value")
+	}
+	return nil
+}
+
 func validateControlRequest(request controlRequest) error {
 	switch request.Command {
 	case "status", "reload", "stop":
-		if request.ExpectedEndpointID != "" {
+		if request.ExpectedEndpointID != "" || request.ExpectedTarget != "" {
 			return errors.New("unexpected endpoint identity for runtime control command")
 		}
 		return nil
-	case "apply":
-		decoded, err := hex.DecodeString(request.ExpectedEndpointID)
-		if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != request.ExpectedEndpointID {
-			return errors.New("invalid expected endpoint identity")
+	case "apply", "route":
+		if request.Command == "apply" {
+			decoded, err := hex.DecodeString(request.ExpectedEndpointID)
+			if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != request.ExpectedEndpointID {
+				return errors.New("invalid expected endpoint identity")
+			}
+		} else if request.ExpectedEndpointID != "" {
+			return errors.New("unexpected endpoint identity for route")
+		}
+		decoded, err := hex.DecodeString(request.ExpectedTarget)
+		if err != nil || len(decoded) != 32 || hex.EncodeToString(decoded) != request.ExpectedTarget {
+			return errors.New("invalid expected runtime target")
 		}
 		return nil
 	default:

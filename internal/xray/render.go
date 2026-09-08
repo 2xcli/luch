@@ -56,10 +56,10 @@ type TUNRenderOptions struct {
 }
 
 type outbound struct {
-	Tag            string                `json:"tag"`
-	Protocol       string                `json:"protocol"`
-	Settings       vlessOutboundSettings `json:"settings"`
-	StreamSettings streamSettings        `json:"streamSettings"`
+	Tag            string          `json:"tag"`
+	Protocol       string          `json:"protocol"`
+	Settings       any             `json:"settings"`
+	StreamSettings *streamSettings `json:"streamSettings,omitempty"`
 }
 
 type vlessOutboundSettings struct {
@@ -215,7 +215,7 @@ func renderDocument(endpoint domain.Endpoint, localPort int, tunOptions *TUNRend
 				Address: config.Address, Port: config.Port, ID: config.UUID,
 				Encryption: config.Encryption, Flow: config.Flow,
 			},
-			StreamSettings: stream,
+			StreamSettings: &stream,
 		}},
 	}
 	return result, nil

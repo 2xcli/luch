@@ -21,6 +21,14 @@ type program struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+		app := cli.New(nil, os.Stdin, os.Stdout, os.Stderr, buildVersion(), nil)
+		if err := app.Run(os.Args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "luch: %v\n", err)
+			os.Exit(cli.ExitCode(err))
+		}
+		return
+	}
 	program, err := buildProgram()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "luch: %v\n", err)
@@ -62,7 +70,7 @@ func buildProgram() (*program, error) {
 	)
 	control := background.NewController(paths, service, os.Stdout, os.Stderr)
 	return &program{
-		app:     cli.NewControlledTerminal(service, control, os.Stdin, os.Stdout, os.Stderr, version),
+		app:     cli.NewControlledTerminal(service, control, os.Stdin, os.Stdout, os.Stderr, buildVersion()),
 		control: control,
 	}, nil
 }

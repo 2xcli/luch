@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-09-05
+Last updated: 2026-09-08
 
 ## Status And Authority
 
@@ -12,16 +12,18 @@ Last updated: 2026-09-05
   `docs/06-compatibility-check-and-runtime-hardening.md` records the current
   compatibility baseline; its check scheduling is superseded by
   `docs/11-bounded-source-check.md`. `docs/07-tun-host-connectivity-incident.md`
-  is the active TUN incident record, and `docs/09-v0.2.0-release-gate.md`
-  governs the completed smoke and pending publication decision. Future
-  configurable traffic routing is recorded separately in
-  `docs/10-configurable-routing.md`.
-- For configurable-routing work, documentation and owner decisions may advance
-  before `v0.2.0`, but no routing CLI, configuration, application, renderer, or
-  runtime implementation may begin until the exact release commit passes Gate C
-  in `docs/09-v0.2.0-release-gate.md` and its annotated `v0.2.0` tag is pushed.
-  The pushed annotated tag is the canonical release marker; the release-gate
-  evidence and this profile are the human-readable status record.
+  is the TUN incident record, and `docs/09-v0.2.0-release-gate.md` records the
+  completed smoke and verified Git-tag publication. The broader configurable
+  routing direction is in `docs/10-configurable-routing.md`; the detailed
+  two-stage plan and Stage 1 implementation evidence are in
+  `docs/12-direct-and-routing.md`.
+- The release prerequisite for routing is complete: the published annotated
+  `v0.2.0` tag resolves to the exact smoke-tested release commit
+  `210d4f5b97fd183471b15d9de6373c10f7cd1ccf`, verified on `origin` again on
+  2026-09-08. The pushed annotated tag is the canonical release marker.
+  After plan review/context compaction, the owner explicitly started Stage 1.
+  Normal Direct/Proxy and version fallback are implemented and verified;
+  Stage 2 remains for owner discussion and separate implementation approval.
 - The owner will create the new repository. Its URL is publication metadata and may remain open; the stable Go module identity is `luch` and is not tied to a hosting account.
 
 ## Product Purpose
@@ -53,7 +55,8 @@ The main experience is:
 - Luch has one proxy endpoint contract: Xray exposes SOCKS5 and HTTP on loopback `127.0.0.1:10808` by default.
 - The listen address is fixed in the initial release. Only the port may be overridden, preventing accidental LAN exposure.
 - Human configuration is optional JSON at `~/.config/luch/config.json`;
-  supported keys are `port`, `xray_path`, and optional `check_url`.
+  supported keys are `port`, `xray_path`, optional `check_url`, and optional
+  version-1 `routing` with mode `direct` or `proxy`. Absent routing means proxy.
 - Xray is discovered from `PATH` unless `xray_path` is configured. Luch does not install or update Xray in the initial release.
 - Direct links are read from stdin, with terminal echo disabled for interactive input. Credentials never belong in command arguments.
 - `luch check` performs real HTTPS requests through one isolated batch Xray:
@@ -70,6 +73,10 @@ The main experience is:
 - The initial protocol boundary accepts validated share links, starting with `vless://`; arbitrary complete Xray JSON profiles are not accepted.
 - A running Luch manager exposes a private owner-only Unix control socket for
   status, stop, and transactional reload without calling a service manager.
+  Protocol 4 requires an expected runtime-target fingerprint for apply and
+  route requests.
+  Protocol-3 managers support new-CLI status and explicit stop only; new route
+  mutations fail before persistence and require an explicit manager upgrade.
 - `luch run` is a foreground process. Luch does not daemonize and does not control systemd, runit, Turnstile, OpenRC, desktop autostart, or login sessions.
 - `luch start` is an implemented detached per-user background mode controlled
   through a private owner-only Unix socket. `stop`, `reload`, `status`, and
@@ -86,11 +93,11 @@ The main experience is:
   stores or pipes a sudo password and never runs a shell for TUN operations.
 - Firewall mutation, system-proxy mutation, GUI control, LAN gateway behavior,
   and non-loopback listeners remain out of scope.
-- The normal/TUN generated Xray configuration has no user traffic-routing policy
-  and no direct outbound. Every connection that reaches Xray uses the selected
-  proxy outbound. A future routing feature must be explicitly user-configured,
-  must preserve this behavior when absent, and must not enable Russian or any
-  other regional policy by default.
+- Normal mode implements explicit global direct/proxy egress. Direct uses
+  only a Freedom outbound; absent routing and explicit proxy preserve the
+  previous selected-VLESS rendering. User destination rules remain unimplemented.
+  TUN accepts effective proxy only and rejects direct before helper work.
+  No Russian or other regional policy is enabled by default.
 - The first approved post-`v0.2.0` routing scenario keeps proxy-aware clients
   permanently configured for the loopback endpoint and lets the owner switch
   the global egress explicitly between the selected proxy and direct host
@@ -111,6 +118,9 @@ luch list
 luch list <source>
 luch use <source> <number>
 luch status
+luch route
+luch route direct
+luch route proxy
 luch start
 luch start --tun
 luch stop
@@ -129,11 +139,11 @@ luch sub remove <name>
 `luch sub list` is intentionally absent because the source summary already shows subscription names and endpoint counts. Exact optional flags and machine-readable output remain implementation details. Commands must have useful errors, predictable exit codes, and no hidden changes to external services or desktop configuration.
 
 `luch use SOURCE NUMBER` stores the desired selection first. With no running
-manager, it reports that the selection will be used on the next start. With a
-running normal or TUN manager, it applies that exact stable selection while
-preserving the active mode. A failed apply returns nonzero and reports the
-stored selection separately from the active server kept or restored by
-rollback.
+manager, it saves selection for later proxy use. With a running normal or TUN
+manager, it applies the selected target while preserving capture mode and
+saved egress. In normal direct, changing only the unused server does not restart
+Xray. A failed apply returns nonzero and reports the stored selection separately
+from the active server kept or restored by rollback.
 
 `luch check` tests the selected server. `luch check SOURCE` tests the current
 servers in one source concurrently, without worker waves. `luch check SOURCE
@@ -154,6 +164,44 @@ Checking while a normal manager is active is allowed because probes own
 separate ports, files, and processes. Checking while TUN mode is active is
 rejected until the Stage 6 physical-route isolation proof is complete; this
 prevents a probe from accidentally measuring a path through the active TUN.
+
+## Direct, Routing, And Version Status
+
+On 2026-09-08 the owner accepted Stage 1 defaults and explicitly started its
+implementation after planning/context compaction. Stage 1 is implemented and
+verified against source baseline `581a558`; evidence is in document 12.
+The owner subsequently authorized committing Stage 1 and updating this profile.
+Publication and live installation remain separate steps.
+
+`luch route direct` and `luch route proxy` persist the desired action. Stopped
+commands save without starting Luch. With a normal foreground/detached manager,
+they validate and apply the saved target through transactional reload. Failed
+validation retains the current process; failed candidate startup restores the
+exact previous target; failure of both terminates the manager with cleanup.
+Configured and active routes remain separate in `status` and bare `route`.
+Switching can interrupt existing connections; there is no automatic fallback.
+
+Direct requires Xray but no selected endpoint. It preserves the saved server,
+and `use` while direct changes selection without restarting solely for that
+unused endpoint. Normal direct follows host routing, including other VPNs;
+it does not force physical-interface bypass. Starting or active Luch TUN rejects
+route commands before saving; TUN startup/reload rejects direct before new
+helper/network operations. Checks continue testing their requested VLESS servers
+through isolated batch outbounds, independently of normal routing.
+
+Ordinary builds now derive `dev-<revision>[-dirty]` from embedded Go metadata,
+with `unknown` when unavailable. An explicitly injected build version wins.
+`version` and `--version` need no application configuration or Xray.
+
+Stage 2 remains a proposal for ordered domain/IP rules, explicit final action,
+and saved rules retained across global overrides. The owner requested a detailed
+explanation of networks and Xray before deciding its exact behavior and start.
+The proposal uses Xray's existing ordered rule matcher and outbound selection;
+Luch would validate user settings and generate Xray configuration. The Luch
+schema, supported matchers and choice of Xray DNS strategy remain proposals.
+`AsIs` avoids extra resolution solely for rule matching; it does not disable
+DNS needed to connect. No `route rules`, rule schema, new release or live
+installation is authorized by Stage 1 implementation.
 
 ## Technical Stack
 
@@ -213,7 +261,7 @@ Use XDG locations, with standard environment-variable overrides:
 
 | Purpose | Default path | Contents |
 | --- | --- | --- |
-| User configuration | `~/.config/luch/config.json` | Optional JSON with `port`, `xray_path`, and `check_url` |
+| User configuration | `~/.config/luch/config.json` | Optional JSON with `port`, `xray_path`, `check_url`, and versioned `routing` |
 | Durable data | `~/.local/share/luch/` | Versioned source, endpoint, and selection data |
 | Persistent state | `~/.local/state/luch/` | Non-secret operational state and diagnostics |
 | Managed runtime assets | `~/.local/lib/luch/` | Optional Luch-managed assets if that feature is approved later |
@@ -230,6 +278,14 @@ disk so older strict binaries can still read a default-only config; a custom
 that key. Secrets and subscription URLs require restrictive file permissions.
 Runtime directories and files must not be world-readable.
 
+A present routing section requires `version: 1` and `mode: direct|proxy`; null,
+unknown fields/versions and invalid modes are rejected. The complete config is
+bounded to 64 KiB. Route and port writes use owner-only atomic replacement under
+a shared private config-writer lock. Routing never changes catalog schema.
+Switching from direct back to proxy removes the version-1 direct section.
+Remove any routing section before using a pre-routing strict binary. Config
+reads do not migrate files, and unrelated port writes do not create routing.
+
 ## Source And Endpoint Model
 
 - A `Source` is either a named subscription or the reserved `manual` source for standalone links.
@@ -244,7 +300,7 @@ Runtime directories and files must not be world-readable.
 
 `luch run` must:
 
-1. Resolve the selected endpoint from durable state.
+1. Resolve the saved route and, when proxy is required, the selected endpoint.
 2. Validate the requested loopback listener and fail clearly if the port is occupied.
 3. Render a minimal Xray config into a private runtime directory.
 4. Start Xray in the foreground as a child process.
@@ -257,12 +313,12 @@ It must not fork into the background, write a global PID file, stop unrelated pr
 manager. The manager owns the runtime lock and private control socket and does
 not imply boot startup or service-manager integration.
 
-When a manager is running, `luch use` sends the expected stable endpoint ID and
-reuses the manager's transactional reload and rollback path without changing
-normal or TUN mode. A concurrent selection change is rejected before the wrong
-target can be applied. With no manager, `use` only stores the selection;
-configuration and subscription changes still require explicit reload or
-restart when their runtime effect is wanted.
+When a manager is running, `luch use` applies an expected stable endpoint ID
+and runtime-target fingerprint through transactional reload without changing
+normal/TUN capture or saved egress. Concurrent target changes reject stale
+applies. In direct, changing only the unused endpoint is a no-op for Xray.
+With no manager, `use` only stores selection. Route commands save/apply their
+own action; other config/subscription changes require explicit reload or restart.
 
 `luch start --tun` must validate Xray and the helper before route activation,
 create one non-persistent `luch0`, pass its descriptor to unprivileged Xray,
@@ -319,10 +375,11 @@ other than read-only active-mode inspection.
   and other-VPN routes direct. It uses owned split-default routes for each
   usable public address family and binds Xray outbound sockets to the physical
   interface selected before TUN activation.
-- TUN route capture and Xray traffic routing are separate layers. The normal/TUN
-  Xray renderer has one selected proxy outbound, so captured public traffic is
-  proxied unless a more-specific host route kept it outside TUN. No configurable
-  Xray direct/proxy split is implemented yet.
+- TUN route capture and Xray traffic routing are separate layers. TUN retains
+  one selected proxy outbound, so captured public traffic is proxied unless a
+  more-specific host route kept it outside TUN. Normal mode can explicitly use
+  direct or proxy for all traffic entering its local listener. Destination
+  rules and TUN direct remain deferred.
 - System resolver configuration is unchanged in the first TUN slice. Public
   resolver traffic follows normal route selection, while a loopback or LAN DNS
   service can remain local/direct; status must not describe this as leak-free
@@ -377,6 +434,13 @@ ignored `dist/`. The privileged scripts use only the fixed helper path and do
 not install Xray or change a service manager. Host smoke remains a separate
 explicit route-mutation gate.
 
+Published Git tag `v0.2.0` identifies commit `210d4f5`, not current `main` or
+the later bounded-check change. Its tagged build reports `luch v0.2.0`.
+Ordinary builds use the embedded revision fallback implemented in document 12.
+The verified development artifact reports `luch dev-581a5584d328-dirty`; it is
+not a tagged release. Existing build-release version injection keeps precedence.
+A separate GitHub Release page/artifact upload has not been verified.
+
 Go is the only build tool currently required. Xray is a separate runtime
 dependency. Its discovery is implemented; TUN mode enforces v26.6.22 or newer
 before invoking the capability helper.
@@ -423,13 +487,24 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   including SIGKILL/reaping when SIGTERM is ignored. Real-Xray mixed results
   prove row mapping; 2000-row rendering and core validation pass. Catalog-lock
   contention and control-socket waits honor the caller's check deadline.
+- Normal direct/proxy switching, persistent version-1 routing, configured/active
+  status, endpoint-independent direct, stale-apply rejection, safe protocol-3
+  status/stop compatibility, TUN exclusion, and embedded build-version fallback
+  are implemented and verified. Real Xray v26.6.22 passes direct/proxy SOCKS TCP,
+  HTTP and UDP traffic with distinguishable local receivers; failed VLESS never
+  reaches the direct receiver. The isolated CLI smoke covers foreground and
+  detached switching, restart persistence and owned cleanup. Full tests, race,
+  vet, module diff and normal/TUN schema checks pass. The owner authorized the
+  Stage 1 commit and profile update; installation remains separate, and
+  destination rules remain for discussion.
 - Detached `start`, private control status, manual reload with rollback, stop,
   and bounded lifecycle logs are implemented as recorded in
   `docs/04-background-runtime.md`. `use` stores a stable desired selection and
-  applies it through an expected-ID guarded, mode-preserving transactional
-  reload when a manager is running, but never starts a stopped manager. Other
-  configuration and subscription changes still require explicit reload or
-  restart for their runtime effect.
+  applies it through an expected-ID/target guarded transactional reload when
+  a manager is running, preserving capture mode and saved egress. Direct does
+  not restart solely for an unused server change. Neither use nor route starts
+  a stopped manager. Route commands save/apply their own action; other config
+  and subscription changes require explicit reload or restart.
 - TUN implementation through helper, external-FD Xray lifecycle, verified
   stop/crash cleanup, reload/rollback, status, and the controlled Void Linux
   6.18 x86_64 namespace traffic matrix is complete. The reviewed helper is
@@ -440,7 +515,9 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   TUN-only Xray DNS pin are implemented in release commit `210d4f5`. Exact
   final untagged and locally tagged `v0.2.0` artifacts passed the bounded
   owner-host traffic, privilege, cleanup, and unchanged-resolver-content smoke.
-  The annotated tag exists locally and publication remains pending.
+  Its annotated Git tag is published on `origin`, with the exact tag object and
+  peeled revision verified on 2026-09-08. The publication prerequisite is closed;
+  later check/routing changes require their own verification and release scope.
 - Paired release build, fixed-path helper install/upgrade/uninstall, disposable
   Stage 6 laboratory, and bounded owner-host smoke scripts are implemented and
   tested within their documented non-host or preflight scopes.
@@ -480,11 +557,11 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   results; no automatic switching policy is currently approved.
 - Active-TUN checks remain deferred until Stage 6 proves that every probe's
   server connection is bound to the pre-TUN physical path.
-- Exact public rule/configuration syntax beyond the accepted global
-  `luch route direct` and `luch route proxy` target, match semantics,
-  category-asset lifecycle, DNS interaction, and verified TUN domain
-  visibility for future configurable traffic routing. No regional routing
-  default is approved.
+- Owner review of document 12's D7-D11: explicit rules activation, schema/limits,
+  and whether to use destination-only matching without extra DNS. These remain
+  proposals; the owner requested clearer Xray/DNS explanations. Broader
+  category-asset lifecycle and verified
+  TUN domain visibility remain deferred. No regional default is approved.
 - Whether TUN support expands beyond the initial Linux 5.10+ x86_64 baseline
   after portable code and cross-build checks pass. Normal proxy-mode platform
   support is unchanged.
@@ -528,11 +605,17 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   and 2000-row render/core validation are verified.
 - [x] Future routing direction approved as explicit user configuration with no
   built-in Russian or other regional default.
-- [x] Routing implementation is sequenced after the pushed annotated `v0.2.0`
-  release tag; only routing documentation and decisions may advance before it.
+- [x] The published annotated `v0.2.0` tag fulfills the release prerequisite
+  for separately approved routing implementation.
 - [x] Stable loopback `direct`/`proxy` egress switching is approved as the first
   routing scenario, separate from endpoint selection and normal/TUN mode.
 - [ ] Configurable traffic routing separately designed, approved, and implemented.
-- [ ] Release gate passes and the next release tag is published.
+- [x] v0.2.0 release gate passes and its published Git tag is verified.
+- [x] Detailed Direct/Proxy, version and ordered-routing draft prepared for
+  discussion in document 12 under planning-only authorization.
+- [x] Owner accepts the Stage 1 plan and explicitly starts implementation.
+- [x] Direct/Proxy and build-version fallback implemented and verified.
+- [x] Owner authorizes committing Stage 1 and updating the project profile.
+- [ ] Ordered-routing stage reviewed, separately started and accepted.
 - [x] Approved core redesign implemented and verified; deferred features remain explicitly out of the first repository milestone.
 - [x] README status warning removed after the documented standalone run target was verified.

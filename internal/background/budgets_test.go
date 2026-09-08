@@ -32,7 +32,7 @@ func TestOperationBudgetsCoverManagerTransactionsBeforeClientDeadline(t *testing
 
 func TestControlRequestRequiresExpectedIDOnlyForApply(t *testing.T) {
 	validID := "00112233445566778899aabbccddeeff"
-	if err := validateControlRequest(controlRequest{Command: "apply", ExpectedEndpointID: validID}); err != nil {
+	if err := validateControlRequest(controlRequest{Command: "apply", ExpectedEndpointID: validID, ExpectedTarget: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, request := range []controlRequest{

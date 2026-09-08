@@ -16,8 +16,9 @@ type CatalogStore interface {
 }
 
 type SettingsStore interface {
-	RuntimeSettings() (port int, xrayPath, checkURL string, err error)
+	RuntimeSettings() (Settings, error)
 	SetPort(port int) error
+	UpdateRouting(domain.RouteMode, func(Settings) error) (Settings, error)
 }
 
 type EndpointParser interface {
@@ -40,7 +41,7 @@ type SubscriptionLoader interface {
 }
 
 type Runtime interface {
-	Run(domain.Endpoint, int, string) error
+	RunTarget(RuntimeTarget) error
 }
 
 type EndpointProber interface {
@@ -81,6 +82,7 @@ type Settings struct {
 	Port     int
 	XrayPath string
 	CheckURL string
+	Route    domain.RouteMode
 }
 
 type RuntimeTarget struct {
@@ -89,15 +91,11 @@ type RuntimeTarget struct {
 	Settings  Settings
 }
 
-type selectedEndpoint struct {
-	selection Selection
-	endpoint  domain.Endpoint
-}
-
 type Status struct {
 	ProxyAddress string
 	XrayPath     string
 	Selected     *Selection
+	Route        domain.RouteMode
 }
 
 type SubscriptionResult struct {
@@ -217,6 +215,10 @@ func (s *Service) UseAndApply(sourceName string, number int, control RuntimeCont
 		return result, nil
 	}
 	result.ManagerRunning = true
+	if active.LegacyRouting {
+		result.Active = active
+		return result, errors.New("selection saved; running Luch uses an older control protocol; explicitly stop it and start the new binary before applying")
+	}
 	applied, err := control.ApplySelection(selected.EndpointID)
 	result.Active = applied
 	if err != nil {
@@ -238,7 +240,7 @@ func (s *Service) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	result := Status{ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath}
+	result := Status{ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath, Route: settings.Route.Effective()}
 	if source, endpoint, ok := catalog.SelectedEndpoint(); ok {
 		selected := Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID}
 		result.Selected = &selected
@@ -250,11 +252,7 @@ func (s *Service) Settings() (Settings, error) {
 	if s.settings == nil {
 		return Settings{}, errors.New("runtime settings are not configured")
 	}
-	port, xrayPath, checkURL, err := s.settings.RuntimeSettings()
-	if err != nil {
-		return Settings{}, err
-	}
-	return Settings{Port: port, XrayPath: xrayPath, CheckURL: checkURL}, nil
+	return s.settings.RuntimeSettings()
 }
 
 func (s *Service) SetPort(port int) error {
@@ -265,19 +263,15 @@ func (s *Service) SetPort(port int) error {
 }
 
 func (s *Service) RuntimeTarget() (RuntimeTarget, error) {
-	selected, err := s.selected()
-	if err != nil {
-		return RuntimeTarget{}, err
-	}
+	return s.RuntimeTargetContext(context.Background())
+}
+
+func (s *Service) RuntimeTargetContext(ctx context.Context) (RuntimeTarget, error) {
 	settings, err := s.Settings()
 	if err != nil {
 		return RuntimeTarget{}, err
 	}
-	return RuntimeTarget{
-		Selection: selected.selection,
-		Endpoint:  selected.endpoint,
-		Settings:  settings,
-	}, nil
+	return s.targetWithSettings(ctx, settings)
 }
 
 func (s *Service) RuntimeTargetExpected(expectedEndpointID string) (RuntimeTarget, error) {
@@ -304,7 +298,7 @@ func (s *Service) Run(beforeStart func(Selection) error) error {
 			return err
 		}
 	}
-	return s.runtime.Run(target.Endpoint, target.Settings.Port, target.Settings.XrayPath)
+	return s.runtime.RunTarget(target)
 }
 
 func (s *Service) RequireManual(name string) error {
@@ -404,21 +398,6 @@ func (s *Service) RemoveSubscription(name string) error {
 	return s.store.Update(func(catalog *domain.Catalog) error {
 		return catalog.RemoveSource(name)
 	})
-}
-
-func (s *Service) selected() (selectedEndpoint, error) {
-	catalog, err := s.store.Read()
-	if err != nil {
-		return selectedEndpoint{}, err
-	}
-	source, endpoint, ok := catalog.SelectedEndpoint()
-	if !ok {
-		return selectedEndpoint{}, errors.New("no endpoint selected; run luch list SOURCE and luch use SOURCE NUMBER")
-	}
-	return selectedEndpoint{
-		selection: Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID},
-		endpoint:  endpoint,
-	}, nil
 }
 
 func address(port int) string {
