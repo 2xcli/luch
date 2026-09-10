@@ -2,90 +2,153 @@
 
 Normal `luch run` and `luch start` expose HTTP and SOCKS on the same loopback
 address, `127.0.0.1:10808` by default. Routing changes the outgoing path for
-traffic already entering Luch. It does not change the operating system's proxy
-settings or capture traffic from applications that do not use this listener.
+traffic already entering Luch. It does not change system proxy settings or
+capture applications that do not use this listener. Full offline instructions
+are available through `luch route --help` or `luch help route`.
 
 ## Mode And Profile
 
 Two independent settings control outgoing traffic:
 
 - `direct` mode sends traffic through the host's ordinary network, including
-  other VPNs. It retains the selected routing profile without applying it.
-- `proxy` mode applies the selected routing profile. The profile may send all
-  traffic through the selected server, send everything directly, or split it
-  by destination. Proxy failures never fall back to direct.
+  other VPNs. It retains the selected profile without applying its rules.
+- `proxy` mode applies the selected profile. A profile may send everything
+  through the selected server, everything directly, or split by destination.
+  Proxy failures never fall back to direct.
+
+Inside a profile, `default` is the action for traffic that matches no rule.
+It is required and can be `proxy` or `direct`. For example, `default: proxy`
+with a direct `.ru` rule proxies everything else. Conversely, `default: direct`
+with one proxy rule proxies only matching destinations. An empty rule list
+sends everything through its default action.
+
+Mode, profile names and server selection are separate. A profile named `direct`
+or `proxy` has no special behavior. SSH receives forwarding requests and knows
+nothing about profile names or rules.
+
+## First Profile: .ru Direct, Everything Else Proxy
+
+With an older running manager, such as v0.3.0, choose a suitable time to stop it
+and start the newly installed binary. The new CLI can inspect and stop the old
+manager; it refuses route mutations until that upgrade. This interrupts existing
+connections and is separate from creating profile files.
 
 ```sh
-luch route direct
-luch route proxy
-luch route profile
-luch route profile custom
-luch route
+luch config migrate
+luch route add ru-direct
+luch route path ru-direct
 ```
 
-Mode and profile commands save intent. A stopped manager remains stopped. A
-running normal manager validates and applies the requested target. Status shows
-configured and active mode, the selected profile and the active profile when
-applicable. A failed apply leaves a visible pending change. Switching effective
-routes can interrupt existing TCP connections. Renaming a profile or rule alone
-does not restart Xray. An SSH connection's lifetime is independent of profiles.
-
-## Configure Profiles
-
-Edit the optional `~/.config/luch/config.json`, or
-`$XDG_CONFIG_HOME/luch/config.json` when overridden. Preserve existing port,
-Xray path and check target. No region or exception is enabled by default.
+Migration preserves the current behavior and any existing policies. It also
+initializes profile files for a fresh installation. `route add` prints the exact
+file path to edit, plus validation and selection commands. It creates this
+neutral template, regardless of the name:
 
 ```json
 {
-  "routing": {
-    "version": 3,
-    "mode": "proxy",
-    "profile": "custom",
-    "profiles": {
-      "default": {"default": "proxy", "rules": []},
-      "custom": {
-        "default": "proxy",
-        "rules": [
-          {
-            "name": "proxy-exception",
-            "match": {"domains": ["login.example.test"]},
-            "action": "proxy"
-          },
-          {
-            "name": "direct-domain",
-            "match": {"domain_suffixes": ["example.test"]},
-            "action": "direct"
-          },
-          {
-            "name": "direct-network",
-            "match": {"cidrs": ["192.0.2.0/24", "2001:db8:1234::/48"]},
-            "action": "direct"
-          }
-        ]
-      },
-      "local": {"default": "direct", "rules": []}
-    }
-  }
+  "default": "proxy",
+  "rules": []
 }
 ```
 
-`default`, `custom` and `local` are editable names with no special runtime
-meaning. `mode` is separate from `profile`, even when a profile happens to be
-named `direct` or `proxy`. A profile contains a final action and an ordered list
-of rules. It is not a server or a subscription.
+Edit the printed file with any text editor. For `.ru` direct and everything else
+through your selected server, replace its contents with:
+
+```json
+{
+  "default": "proxy",
+  "rules": [
+    {
+      "name": "ru-direct",
+      "match": {"domain_suffixes": ["ru"]},
+      "action": "direct"
+    }
+  ]
+}
+```
+
+This matches `.ru` domains and subdomains, not all Russian services or IPs.
+It does not include `.su` or `.рф` automatically. If needed, add `su` and
+`xn--p1ai` to the same suffix array explicitly. Applications must send the
+hostname to Luch; use HTTP proxying or remote-resolution SOCKS (`socks5h`).
+
+```sh
+luch config validate
+luch route profile ru-direct
+luch route proxy
+luch status
+```
+
+Validation reports errors across all files. Selection validates the chosen
+profile; an unrelated invalid file does not prevent selecting a valid one.
+Selecting a profile keeps the current global mode, so `route proxy` explicitly
+enables its rules. A stopped Luch remains stopped: use `luch start` when ready.
+A running normal manager applies the requested target. Switching effective
+routes can interrupt existing TCP connections.
+
+Creating or editing a file does not change the running manager. After later
+edits to the selected profile, validate and explicitly apply them:
 
 ```sh
 luch config validate
 luch reload
 ```
 
-Validation checks configuration syntax and all profiles, including inactive
-ones. It does not test remote connectivity. File edits alone do not change the
-running manager. Select a server with `luch use SOURCE NUMBER` whenever an
-active rule or final action can use proxy. All-direct operation requires Xray
-but no selected server. `luch check` tests the requested server independently
-of the selected main routing profile.
+## Files And Commands
+
+Profiles live beside config.json in `~/.config/luch/routes/NAME.json`, or
+`$XDG_CONFIG_HOME/luch/routes/NAME.json` when overridden. The filename without
+`.json` is the profile name. Luch creates files exclusively and never overwrites
+an existing path, including an empty file or symlink. Selection, mode changes,
+port changes, reload and repeated migration never rewrite a version-4 profile.
+There is no built-in region policy or automatic file watcher.
+
+Version 4 keeps only mode and selection in the main config. Preserve your
+existing `port`, `xray_path` and `check_url` settings:
+
+```json
+{
+  "routing": {
+    "version": 4,
+    "mode": "proxy",
+    "profile": "ru-direct"
+  }
+}
+```
+
+| Command | Result |
+| --- | --- |
+| `luch route` | Show configured and active mode/profile |
+| `luch route direct` | Use direct globally; retain selected profile |
+| `luch route proxy` | Apply selected profile |
+| `luch route profile` | List names, selection, paths and validity |
+| `luch route profile NAME` | Select and apply a profile, preserving mode |
+| `luch route add NAME` | Create an all-proxy template; keep selection and runtime |
+| `luch route path [NAME]` | Print only the absolute path; default to selected name |
+| `luch route remove NAME` | Delete a profile that is neither selected nor applied |
+| `luch config validate` | Validate main config and every profile file |
+| `luch config migrate` | Explicitly migrate inline settings to profile files |
+| `luch route --help` | Show complete offline instructions and a rule example |
+
+`route profile` marks the selected name with `*`. Valid rows show rule count and
+unmatched action; invalid rows show an error and path. Validity checks JSON and
+policy rules, not remote connectivity. Listing succeeds when it can enumerate
+profiles, even if some rows are invalid. `config validate` exits nonzero for any
+invalid profile. Neither command needs a running manager.
+
+`route path` prints a path even when the file is missing, to help repair it.
+To rename a file, rename it with your ordinary file manager/editor, then select
+the new name. A missing old selection does not prevent choosing a valid new
+one. To delete through Luch, first select and apply another profile. Removal
+refuses the selected or currently applied profile and refuses to guess when
+manager status cannot be established. It never chooses a replacement for you.
+
+In proxy mode, a missing or invalid selected file rejects startup/reload and
+keeps any existing running target. Status still shows the active manager and
+the file error. Global direct ignores profile contents. Independent `luch check`
+probes the requested server without requiring the main selected profile to be
+valid. All-direct operation requires Xray but no selected server; a policy with
+any proxy exit requires a server selected through `luch use SOURCE NUMBER`.
 
 ## Matching And DNS
 
@@ -110,15 +173,14 @@ IP addresses in domain fields are rejected. IP zones, IPv4-mapped IPv6
 selectors, duplicate normalized values and mixed matcher kinds are rejected.
 
 Hostname rules require the application to send a hostname to the proxy.
-Use remote-resolution SOCKS (often called `socks5h`) where supported. An
-application that supplies only an IP provides no original hostname for these
-rules. Luch enables no sniffing to recover one.
+An application that supplies only an IP provides no original hostname for
+these rules. Luch enables no sniffing to recover one.
 
 Xray uses `AsIs`: it makes no additional DNS lookup just to evaluate IP rules.
 A hostname therefore does not match a CIDR because it could resolve there.
-DNS needed for the selected connection still works: direct uses ordinary host
-resolution; proxy forwards the hostname through the selected VLESS or SSH server. This does not change
-system resolver files or promise leak-free DNS. See the official
+DNS needed for the connection still works: direct uses ordinary host resolution;
+proxy forwards the hostname through the selected VLESS or SSH server. This does
+not change system resolver files or promise leak-free DNS. See the official
 [Xray routing documentation](https://xtls.github.io/en/config/routing.html) and
 [Freedom documentation](https://xtls.github.io/en/config/outbounds/freedom.html).
 
@@ -137,50 +199,59 @@ mutations reject an active or starting TUN. Checks reject active TUN.
 
 ## Migration And Recovery
 
-```sh
-luch config migrate
-```
-
-Migration writes version 3 explicitly and backs up an existing config to
-`config.json.pre-profiles` with owner-only permissions. It never overwrites an
-existing backup. Running it again on version 3 is a no-op. Reads and unrelated
-port writes never migrate a config.
+`luch config migrate` explicitly writes version 4 and profile files. It backs up
+an existing config to `config.json.pre-route-files` with owner-only permissions,
+without overwriting a backup. An older `config.json.pre-profiles` is preserved.
+Profile files are written and synced before atomically switching the main config.
+Existing conflicting filenames make migration fail instead of replacing them.
 
 - Absent routing and version 1 retain their global mode and use an all-proxy
   profile named `default`.
-- Version 2's global proxy maps to mode `proxy`, profile `default`.
-- Version 2's rules mode maps to mode `proxy`, profile `rules`.
-- Version 2's direct mode stays `direct` and remembers profile `rules`.
-- Version 2's saved policy is retained in `rules` in every case. Migration
-  preserves effective traffic behavior, including dormant rules.
+- Version 2 global proxy maps to mode `proxy`, profile `default`.
+- Version 2 rules mode maps to mode `proxy`, profile `rules`.
+- Version 2 direct mode stays `direct` and remembers profile `rules`.
+- Version 2's saved policy is retained in `rules` in every case.
+- Version 3 retains its mode, selected name and all policies, including inactive
+  ones. Each policy moves to a file; inline copies are removed from config.
 
-Versions 1 and 2 remain readable. The old `route rules` spelling works only
-with version 2; migrate and use independent mode/profile commands going forward.
-A missing routing section still uses all-proxy behavior. Before downgrading,
-stop with a compatible CLI and restore the private backup or explicitly choose
-a config schema supported by the older binary.
+Running migration again on version 4 is a no-op. It never recreates missing or
+invalid files. Reads, startup and unrelated config writes never migrate.
+Versions 1–3 remain readable before explicit migration. File add/path/remove
+require migration; old version-3 profile selection still works. The old
+`route rules` spelling works only with version 2. Missing routing still means
+all-proxy until migration materializes that default.
+
+A crash or storage error during migration may leave a backup or unreferenced
+staged files. Inspect the reported paths and main config before retrying; move
+conflicting files aside explicitly if appropriate. Luch does not overwrite or
+guess ownership of leftovers. Ordinary failed migration rolls back only unchanged
+files it created; uncertain config commit status retains them for recovery.
+Before downgrading, stop with a compatible CLI and restore the private config
+backup or explicitly choose a schema supported by the older binary.
 
 Invalid candidates keep the active process. A failed candidate startup restores
 the previous complete target; failed restoration terminates the manager with
 owned-resource cleanup. Saved configuration can differ from active state after
-an error; `status` shows that difference. Control protocol 6 supports SSH and
-separate profiles. Old protocol 3/4/5 managers support status and explicit stop
-only; upgrading a running manager requires stopping it and starting the new
-binary.
+an error; `status` shows that difference. Control protocol 7 supports profile
+files. Old protocol 3/4/5/6 managers support status and explicit stop only;
+upgrade them by stopping and starting the new binary when ready.
 
 ## Limits And Deferred Features
 
-- Complete config: 64 KiB on read and write, including formatting.
-- 1–64 named profiles; names use 1–32 ASCII letters/digits, `_` or `-` and
-  begin with a letter/digit. The selected name must exist.
+- Main config: 64 KiB on read and write, including formatting.
+- At most 64 profile files, each at most 64 KiB; directory scans reject more
+  than 4096 total entries. Startup reads only the selected profile in proxy mode.
+- Names use 1–32 ASCII letters/digits, `_` or `-` and begin with a letter/digit.
 - Each profile: at most 256 rules, 64 values per rule and 2048 values total.
-- Unknown fields/versions, null routing fields and duplicate nested keys fail.
+- Unknown fields/versions, null values and duplicate nested keys fail.
+- Profile files and their directory must not be symlinks; special files such as
+  FIFOs are rejected without waiting on them.
 - Block mode, category downloads, ports/processes, regex, DNS-assisted matching,
   TUN rules, a rule editor and configuration watching remain deferred.
 
 ## Checklist
 
-- [x] Separate mode/profile commands and version-3 examples match implementation.
-- [x] Migration preserves prior behavior and retained rules with a private backup.
+- [x] File commands, validity output and version-4 examples match implementation.
+- [x] Migration preserves prior behavior and dormant rules with a private backup.
 - [x] TCP/HTTP ordering and explicit mixed-policy UDP rejection tested in Xray.
-- [x] DNS visibility, TUN exclusion and independent checks documented.
+- [x] DNS visibility, TUN exclusion, recovery and independent checks documented.

@@ -205,7 +205,7 @@ func (s *Service) check(ctx context.Context, control RuntimeControl, candidates 
 		return CheckSummary{}, errors.New("server checker returned no runtime guard")
 	}
 	defer guard.Close()
-	settings, err := s.Settings()
+	settings, err := s.BaseSettings()
 	if err != nil {
 		return CheckSummary{}, err
 	}

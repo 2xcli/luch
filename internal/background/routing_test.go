@@ -309,7 +309,7 @@ func TestActiveTUNRejectsRouteAndManualDirectReloadBeforeHelperWork(t *testing.T
 }
 
 func TestLegacyManagerAllowsStatusAndExplicitStopButRejectsRouteBeforeSave(t *testing.T) {
-	for _, version := range []int{3, 4} {
+	for _, version := range []int{3, 4, 5, 6} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) { testLegacyManager(t, version) })
 	}
 }
@@ -379,7 +379,7 @@ func TestOldMutationsRejectedByNewManager(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	ready, done := f.startManager(t)
 	defer stopRouteFixture(t, f, done)
-	for _, version := range []int{3, 4, 5, controlProtocolVersion + 1} {
+	for _, version := range []int{3, 4, 5, 6, controlProtocolVersion + 1} {
 		for _, command := range []string{"reload", "apply", "route", "stop"} {
 			if _, err := f.client.callRequest(controlRequest{Version: version, Command: command}); err == nil {
 				t.Fatalf("accepted old %s", command)

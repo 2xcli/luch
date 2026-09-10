@@ -89,7 +89,13 @@ luch stop
 
 Mode and profile behavior is described in [ROUTING.md](ROUTING.md). Xray alone
 chooses each traffic destination's direct or proxy exit. SSH receives only TCP
-forwarding requests and knows nothing about profiles.
+forwarding requests and knows nothing about profiles. Use `luch route --help`
+for offline instructions, including the complete `.ru` direct example.
+`luch route profile` lists profile paths and validity. Initialize editable
+files with `luch config migrate`, then create a template with
+`luch route add NAME`. File creation does not switch routes. When updating from
+v0.3.0, explicitly stop/start with the new binary before applying
+route changes; migration does not restart a manager.
 
 The transport opens on first use and is shared by proxied TCP connections.
 Switching a mode or profile keeps it available. Selecting a different server

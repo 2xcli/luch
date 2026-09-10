@@ -1,9 +1,13 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+
+	"golang.org/x/sys/unix"
 
 	"luch/internal/application"
 	"luch/internal/domain"
@@ -36,6 +40,20 @@ func (s *ConfigStore) RoutingProfiles() (map[string]*domain.RoutingPolicy, error
 	if err != nil {
 		return nil, err
 	}
+	if c.Routing != nil && c.Routing.Version == fileRoutingVersion {
+		rows, err := s.ListRoutingProfiles()
+		if err != nil {
+			return nil, err
+		}
+		result := make(map[string]*domain.RoutingPolicy, len(rows))
+		for _, row := range rows {
+			if row.Err != nil {
+				return nil, row.Err
+			}
+			result[row.Name] = row.Policy
+		}
+		return result, nil
+	}
 	return migratedRouting(c).Profiles, nil
 }
 
@@ -63,32 +81,97 @@ func (s *ConfigStore) MigrateRouting() error {
 	if err != nil {
 		return err
 	}
-	if c.Routing != nil && c.Routing.Version == 3 {
+	if c.Routing != nil && c.Routing.Version == fileRoutingVersion {
 		return nil
 	}
+	previous := migratedRouting(c)
 	raw, err := os.ReadFile(s.path)
-	if err == nil {
-		backup := s.path + ".pre-profiles"
-		f, e := os.OpenFile(backup, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			return fmt.Errorf("create routing backup: %w", e)
-		}
-		_, e = f.Write(raw)
-		if e == nil {
-			e = f.Sync()
-		}
-		closeErr := f.Close()
-		if e != nil {
-			return e
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	configExists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	c.Routing = migratedRouting(c)
-	return s.save(c)
+	backup := s.path + ".pre-route-files"
+	if configExists {
+		if _, err := os.Lstat(backup); err == nil {
+			return fmt.Errorf("routing backup already exists: %s", backup)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	dir, err := s.openRoutes(true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	existing, err := profileNames(dir)
+	if err != nil {
+		return err
+	}
+	if len(existing)+len(previous.Profiles) > maxProfileFiles {
+		return errors.New("migration would exceed 64 profile files")
+	}
+	names := make([]string, 0, len(previous.Profiles))
+	for name := range previous.Profiles {
+		var stat unix.Stat_t
+		err := unix.Fstatat(int(dir.Fd()), name+".json", &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			return fmt.Errorf("profile already exists; migration will not overwrite %s", s.profilePath(name))
+		}
+		if !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var created []createdProfile
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackCreated(dir, created)
+		}
+	}()
+	for _, name := range names {
+		data, err := json.MarshalIndent(previous.Profiles[name], "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		if len(data) > maxProfileBytes {
+			return errors.New("migrated profile exceeds 64 KiB")
+		}
+		file, err := createProfileFile(dir, name, data)
+		if file.info != nil {
+			created = append(created, file)
+		}
+		if err != nil {
+			return fmt.Errorf("create migrated profile %s: %w", s.profilePath(name), err)
+		}
+	}
+	if err := dir.Sync(); err != nil {
+		return err
+	}
+	if configExists {
+		f, err := os.OpenFile(backup, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return fmt.Errorf("create routing backup: %w", err)
+		}
+		_, writeErr := f.Write(raw)
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+			return err
+		}
+	}
+	c.Routing = &RoutingConfig{Version: fileRoutingVersion, Mode: previous.Mode, Profile: previous.Profile}
+	if err := s.save(c); err != nil {
+		// Atomic rename may have committed before a directory-sync failure.
+		// Retain files if the config references them or cannot be re-read safely.
+		current, readErr := s.Read()
+		committed = readErr != nil || current.Routing != nil && current.Routing.Version == fileRoutingVersion
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *ConfigStore) SelectRoutingProfile(name string, validate func(application.Settings) error) (application.Settings, error) {
@@ -101,14 +184,22 @@ func (s *ConfigStore) SelectRoutingProfile(name string, validate func(applicatio
 	if err != nil {
 		return application.Settings{}, err
 	}
-	if c.Routing == nil || c.Routing.Version != 3 {
+	if c.Routing == nil || c.Routing.Version != 3 && c.Routing.Version != fileRoutingVersion {
 		return application.Settings{}, errors.New("run luch config migrate before selecting named routing profiles")
 	}
 	c.Routing.Profile = name
 	if err = c.Validate(); err != nil {
 		return application.Settings{}, err
 	}
-	settings := c.settings()
+	if c.Routing.Version == fileRoutingVersion {
+		if _, err = s.readProfile(name); err != nil {
+			return application.Settings{}, err
+		}
+	}
+	settings, err := s.resolveSettings(c)
+	if err != nil {
+		return application.Settings{}, err
+	}
 	if err = validate(settings); err != nil {
 		return application.Settings{}, err
 	}

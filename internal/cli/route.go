@@ -40,6 +40,12 @@ func (a *App) printRouteSummary(settings application.Settings, active *applicati
 }
 
 func (a *App) route(args []string) error {
+	if len(args) > 0 && (args[len(args)-1] == "--help" || args[len(args)-1] == "-h") {
+		return a.routeHelp()
+	}
+	if len(args) > 0 && (args[0] == "add" || args[0] == "remove" || args[0] == "path") {
+		return a.routeFile(args[0], args[1:])
+	}
 	if len(args) > 0 && args[0] == "profile" {
 		return a.routeProfile(args[1:])
 	}
@@ -47,9 +53,15 @@ func (a *App) route(args []string) error {
 		return usage("usage: luch route [direct|proxy] | luch route profile [NAME]")
 	}
 	if len(args) == 0 {
-		settings, err := a.service.Settings()
-		if err != nil {
-			return err
+		settings, settingsErr := a.service.Settings()
+		var profileErr *application.ProfileError
+		if settingsErr != nil && !errors.As(settingsErr, &profileErr) {
+			return settingsErr
+		}
+		if settingsErr != nil {
+			if _, err := fmt.Fprintf(a.out, "Routing error: %v\n", settingsErr); err != nil {
+				return err
+			}
 		}
 		if a.control == nil {
 			return errors.New("runtime control is not configured")
@@ -59,7 +71,7 @@ func (a *App) route(args []string) error {
 			_, writeErr := fmt.Fprintf(a.out, "Configured mode: %s\nActive mode: unknown\n", settings.Route.Effective())
 			return errors.Join(err, writeErr)
 		}
-		return a.printRouteSummary(settings, active)
+		return errors.Join(settingsErr, a.printRouteSummary(settings, active))
 	}
 	control, ok := a.control.(application.RouteControl)
 	if !ok {

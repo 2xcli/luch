@@ -33,7 +33,7 @@ func TestProfileMigrationPreservesBehaviorAndBackup(t *testing.T) {
 			if !(application.RuntimeTarget{Settings: before}).EqualEffective(application.RuntimeTarget{Settings: after}) {
 				t.Fatal("migration changed effective target")
 			}
-			backup, err := os.ReadFile(path + ".pre-profiles")
+			backup, err := os.ReadFile(path + ".pre-route-files")
 			if err != nil || !bytes.Equal(backup, raw) {
 				t.Fatal("backup differs")
 			}
@@ -54,12 +54,11 @@ func TestProfileSelectionIsIndependentOfMode(t *testing.T) {
 	if err := store.MigrateRouting(); err != nil {
 		t.Fatal(err)
 	}
-	config, err := store.Read()
+	profilePath, err := store.CreateRoutingProfile("custom")
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.Routing.Profiles["custom"] = &domain.RoutingPolicy{Default: domain.RouteDirect, Rules: []domain.RoutingRule{}}
-	if err := store.save(config); err != nil {
+	if err := os.WriteFile(profilePath, []byte(`{"default":"direct","rules":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpdateRouting(domain.RouteDirect, acceptRoute); err != nil {

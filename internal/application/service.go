@@ -250,9 +250,10 @@ func (s *Service) UseAndPrepare(sourceName string, number int, control RuntimeCo
 }
 
 func (s *Service) Status() (Status, error) {
-	settings, err := s.Settings()
-	if err != nil {
-		return Status{}, err
+	settings, settingsErr := s.Settings()
+	var profileErr *ProfileError
+	if settingsErr != nil && !errors.As(settingsErr, &profileErr) {
+		return Status{}, settingsErr
 	}
 	catalog, err := s.store.Read()
 	if err != nil {
@@ -263,7 +264,7 @@ func (s *Service) Status() (Status, error) {
 		selected := Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID}
 		result.Selected = &selected
 	}
-	return result, nil
+	return result, settingsErr
 }
 
 func (s *Service) Settings() (Settings, error) {

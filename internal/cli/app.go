@@ -75,6 +75,9 @@ func ExitCode(err error) int {
 }
 
 func (a *App) Run(args []string) error {
+	if len(args) == 2 && args[0] == "help" && args[1] == "route" {
+		return a.routeHelp()
+	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		return a.help()
 	}
@@ -278,11 +281,18 @@ func (a *App) use(sourceName string, number int) error {
 	return err
 }
 
-func (a *App) status() error {
-	configured, err := a.service.Status()
-	if err != nil {
-		return err
+func (a *App) status() (retErr error) {
+	configured, settingsErr := a.service.Status()
+	if settingsErr != nil {
+		if configured.ProxyAddress == "" {
+			return settingsErr
+		}
+		defer func() { retErr = errors.Join(retErr, settingsErr) }()
+		if _, err := fmt.Fprintf(a.out, "Routing error: %v\n", settingsErr); err != nil {
+			return err
+		}
 	}
+	var err error
 	selected := "none"
 	if configured.Selected != nil {
 		selected = fmt.Sprintf("[%s] %s", configured.Selected.Source, configured.Selected.Name)
@@ -586,7 +596,7 @@ func (a *App) logs() error {
 
 func (a *App) config(args []string) error {
 	if len(args) == 1 && args[0] == "validate" {
-		if _, err := a.service.Settings(); err != nil {
+		if err := a.service.ValidateConfiguration(); err != nil {
 			return err
 		}
 		_, err := fmt.Fprintln(a.out, "Configuration is valid.")
@@ -596,11 +606,11 @@ func (a *App) config(args []string) error {
 		if err := a.service.MigrateRouting(); err != nil {
 			return err
 		}
-		_, err := fmt.Fprintln(a.out, "Routing profiles are ready. Run luch reload to apply configuration changes.")
+		_, err := fmt.Fprintln(a.out, "Routing profile files are ready. Run luch route profile to see paths and validity. No runtime changes were applied.")
 		return err
 	}
 	if len(args) == 1 && args[0] == "show" {
-		settings, err := a.service.Settings()
+		settings, err := a.service.BaseSettings()
 		if err != nil {
 			return err
 		}
@@ -863,16 +873,20 @@ Available commands:
   luch stop                 stop the running Luch manager
   luch reload               apply selected server and runtime settings
   luch route [direct|proxy]  show or switch the global mode
-  luch route profile [NAME] list or select a routing profile
+  luch route profile [NAME] list profiles, paths and validity; or select one
                             proxy mode applies the selected profile
+  luch route add NAME       create an editable profile template, never overwrite
+  luch route path [NAME]    print the profile file path (default: selected)
+  luch route remove NAME    delete an unused profile file
+  luch route --help         routing instructions and a complete .ru example
   luch logs                 show bounded lifecycle diagnostics
   luch check                test the selected server through Xray and HTTPS
   luch check SOURCE         test every server in a source
   luch check SOURCE NUMBER  test one server without selecting it
   luch run                  run Xray in the foreground
   luch config show          show effective runtime configuration
-  luch config validate      validate config.json without changing it
-  luch config migrate       back up and migrate routing to named profiles
+  luch config validate      validate config and all profile files, without changes
+  luch config migrate       back up and migrate routing to separate profile files
   luch config set port N    set the local proxy port
   luch remove NAME          remove a manual endpoint
   luch sub add NAME         add a named subscription

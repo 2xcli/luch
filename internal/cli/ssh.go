@@ -363,7 +363,7 @@ func (a *App) runtimeCredentials(mode application.RuntimeMode, source string, nu
 }
 
 func (a *App) routingCredentials(mode domain.RouteMode, profile string) error {
-	settings, err := a.service.Settings()
+	settings, err := a.service.PreviewRouting(mode, profile)
 	if err != nil {
 		return err
 	}
@@ -374,20 +374,6 @@ func (a *App) routingCredentials(mode domain.RouteMode, profile string) error {
 	// Stopped route commands persist intent; credentials are acquired at start.
 	if active == nil || active.LegacyRouting || active.Mode == application.RuntimeModeTUN {
 		return nil
-	}
-	if mode != "" {
-		settings.Route = mode
-	}
-	if profile != "" {
-		profiles, err := a.service.RoutingProfiles()
-		if err != nil {
-			return err
-		}
-		if profiles[profile] == nil {
-			return errors.New("routing profile not found")
-		}
-		settings.Profile = profile
-		settings.Policy = profiles[profile]
 	}
 	if !settings.NeedsProxy() {
 		return nil

@@ -144,4 +144,7 @@ func TestRoutingWriteCannotExceedReadLimit(t *testing.T) {
 	}
 }
 
-func normalizedPolicyHash(p *domain.RoutingPolicy) string { normalized,_:=p.Normalize(); return normalized.Fingerprint() }
+func normalizedPolicyHash(p *domain.RoutingPolicy) string {
+	normalized, _ := p.Normalize()
+	return normalized.Fingerprint()
+}

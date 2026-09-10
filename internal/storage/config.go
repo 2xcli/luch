@@ -103,7 +103,7 @@ func (s *ConfigStore) RuntimeSettings() (application.Settings, error) {
 	if err != nil {
 		return application.Settings{}, err
 	}
-	return config.settings(), nil
+	return s.resolveSettings(config)
 }
 
 func (c Config) settings() application.Settings {
@@ -114,7 +114,10 @@ func (c Config) settings() application.Settings {
 		policy, _ = c.Routing.RoutingPolicy.Normalize() // Read/Validate established validity.
 	}
 	profile := "default"
-	if c.Routing != nil && c.Routing.Version == 3 {
+	if c.Routing != nil && c.Routing.Version == fileRoutingVersion {
+		profile = c.Routing.Profile
+		policy = nil
+	} else if c.Routing != nil && c.Routing.Version == 3 {
 		profile = c.Routing.Profile
 		policy, _ = c.Routing.Profiles[profile].Normalize()
 	} else if c.Routing != nil && c.Routing.Version == 2 && mode != domain.RouteProxy {
@@ -152,7 +155,11 @@ func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(applica
 	if err := config.Validate(); err != nil {
 		return application.Settings{}, err
 	}
-	if err := validate(config.settings()); err != nil {
+	settings, err := s.resolveSettings(config)
+	if err != nil {
+		return application.Settings{}, err
+	}
+	if err := validate(settings); err != nil {
 		return application.Settings{}, err
 	}
 	if mode == domain.RouteProxy && config.Routing.Version == 1 {
@@ -163,7 +170,7 @@ func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(applica
 			return application.Settings{}, err
 		}
 	}
-	return config.settings(), nil
+	return settings, nil
 }
 
 func (s *ConfigStore) SetPort(port int) error {

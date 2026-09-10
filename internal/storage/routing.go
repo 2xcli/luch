@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+
+	"luch/internal/domain"
 )
 
 func (r *RoutingConfig) Validate() error {
@@ -21,8 +23,12 @@ func (r *RoutingConfig) Validate() error {
 		}
 	case 3:
 		return r.validateProfiles()
+	case fileRoutingVersion:
+		if !r.Mode.ActionValid() || !domain.ValidName(r.Profile) || r.RoutingPolicy != nil || r.Profiles != nil {
+			return errors.New("routing version 4 requires mode direct|proxy and profile, without inline rules/profiles")
+		}
 	default:
-		return errors.New("config routing requires version 1, 2 or 3")
+		return errors.New("config routing requires version 1, 2, 3 or 4")
 	}
 	return nil
 }

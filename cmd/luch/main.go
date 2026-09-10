@@ -21,7 +21,8 @@ type program struct {
 }
 
 func main() {
-	if len(os.Args) == 1 || len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-h") {
+	routeHelp := len(os.Args) >= 3 && os.Args[1] == "route" && (os.Args[len(os.Args)-1] == "--help" || os.Args[len(os.Args)-1] == "-h")
+	if routeHelp || len(os.Args) == 1 || len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-h") {
 		app := cli.New(nil, os.Stdin, os.Stdout, os.Stderr, buildVersion(), nil)
 		if err := app.Run(os.Args[1:]); err != nil {
 			fmt.Fprintf(os.Stderr, "luch: %v\n", err)

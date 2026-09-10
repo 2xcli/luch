@@ -117,13 +117,47 @@ func TestManagerSSHPrivateCredentialHandoffProfilesAndStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.Routing.Profiles["renamed"] = config.Routing.Profiles["default"]
-	write()
+	if _, err := f.settings.CreateRoutingProfile("renamed"); err != nil {
+		t.Fatal(err)
+	}
 	before := active.StartedAt
 	result, err := parent.SelectRoutingProfile("renamed", control)
 	if err != nil || !result.Active.StartedAt.Equal(before) || result.Active.Profile != "renamed" {
 		t.Fatal("profile rename restarted Xray or failed to update status", err)
 	}
+	profilePath, err := f.settings.RoutingProfilePath("renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileBytes, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Reload(); err == nil {
+		t.Fatal("corrupted active profile applied")
+	}
+	afterInvalid, err := control.Active()
+	if err != nil || !afterInvalid.StartedAt.Equal(result.Active.StartedAt) {
+		t.Fatal("invalid profile interrupted runtime", err)
+	}
+	request()
+	if err := os.WriteFile(profilePath, profileBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	invalidPath, err := f.settings.CreateRoutingProfile("unfinished")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalidPath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Reload(); err != nil {
+		t.Fatal("invalid inactive profile blocked runtime", err)
+	}
+	request()
 	// Validate a bad candidate before stopping the current Xray/SSH transaction.
 	originalPath := config.XrayPath
 	config.XrayPath = "/missing-test-xray"

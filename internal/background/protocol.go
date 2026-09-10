@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	controlProtocolVersion = 6
+	controlProtocolVersion = 7
 	maxControlMessage      = 4 << 10
 	controlReadTimeout     = statusOperationBudget + controlTransportSlack
 )
@@ -87,10 +87,10 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 	if err := decodeControl(connection, &response); err != nil {
 		return controlResponse{}, fmt.Errorf("read control response: %w", err)
 	}
-	if (response.Version == 3 || response.Version == 4 || response.Version == 5) && request.Version == controlProtocolVersion && request.Command == "status" {
+	if (response.Version == 3 || response.Version == 4 || response.Version == 5 || response.Version == 6) && request.Version == controlProtocolVersion && request.Command == "status" {
 		return c.callRequestContext(ctx, controlRequest{Version: response.Version, Command: "status"})
 	}
-	legacy := (response.Version == 3 || response.Version == 4 || response.Version == 5) && request.Version == response.Version && (request.Command == "status" || request.Command == "stop")
+	legacy := (response.Version == 3 || response.Version == 4 || response.Version == 5 || response.Version == 6) && request.Version == response.Version && (request.Command == "status" || request.Command == "stop")
 	if response.Version != controlProtocolVersion && !legacy {
 		return controlResponse{}, fmt.Errorf("unsupported control protocol version %d", response.Version)
 	}
