@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-09-08
+Last updated: 2026-09-10
 
 ## Status And Authority
 
@@ -22,17 +22,24 @@ Last updated: 2026-09-08
   `210d4f5b97fd183471b15d9de6373c10f7cd1ccf`, verified on `origin` again on
   2026-09-08. The pushed annotated tag is the canonical release marker.
   After plan review/context compaction, the owner explicitly started Stage 1.
-  Normal Direct/Proxy and version fallback are implemented and verified;
-  Stage 2 remains for owner discussion and separate implementation approval.
+  Direct/Proxy, version fallback and destination rules were subsequently
+  implemented. On 2026-09-10, the owner confirmed synchronizing this profile
+  and README with embedded SSH, separate routing profiles and compatibility,
+  then committing and releasing v0.3.0. Implementation is committed as
+  `36ffe106d1dfa125e5c1d0aae3c07e4dfe9262d6`; documents 13/14 record the
+  current release decisions and checks, superseding earlier proposed behavior.
+  The owner explicitly waived another external VLESS host smoke after a
+  readiness timeout and reporting no working VLESS endpoint. Its cause remains
+  unconfirmed. No more disruptive owner-host tests are authorized now.
 - The owner will create the new repository. Its URL is publication metadata and may remain open; the stable Go module identity is `luch` and is not tied to a hosting account.
 
 ## Product Purpose
 
-Luch is a lightweight, understandable Linux CLI for using Xray as a local proxy. VLESS is the primary protocol. The internal model must allow later support for other Xray protocols without turning the CLI into an Xray configuration editor.
+Luch is a lightweight Linux CLI providing a local HTTP/SOCKS proxy through VLESS or SSH. VLESS uses external Xray; SSH uses an embedded Go client, while Xray retains local listeners and destination routing. The internal model allows later protocol adapters without making the CLI an Xray configuration editor.
 
 The main experience is:
 
-1. Add a VLESS link or named subscription.
+1. Add a VLESS link, named subscription or standalone SSH server.
 2. See a short source summary, then list endpoints from one source.
 3. Select an endpoint by source and displayed number.
 4. Run a local proxy in the foreground.
@@ -43,8 +50,8 @@ The main experience is:
 - Product and binary name: `luch`.
 - Primary platform: Linux.
 - Primary protocol: VLESS through external Xray-core.
-- Direct VLESS links and subscription sources are both first-class inputs.
-- Manually added links live in the reserved `manual` source. Every subscription uses its user-defined source name.
+- Direct VLESS links, subscriptions and standalone SSH servers are supported inputs.
+- Standalone VLESS and SSH connections live in reserved source `manual`. Every subscription uses its user-defined source name.
 - `luch list` shows source summaries and endpoint counts; `luch list SOURCE` shows endpoints from only one source.
 - `luch use SOURCE NUMBER` selects from that source's current display, while
   durable selection uses stable endpoint identity rather than the displayed
@@ -56,7 +63,8 @@ The main experience is:
 - The listen address is fixed in the initial release. Only the port may be overridden, preventing accidental LAN exposure.
 - Human configuration is optional JSON at `~/.config/luch/config.json`;
   supported keys are `port`, `xray_path`, optional `check_url`, and optional
-  version-1 `routing` with mode `direct` or `proxy`. Absent routing means proxy.
+  versioned `routing`. Version 3 separates mode `direct|proxy`, selected profile
+  and named policies. Versions 1/2 remain readable. Absent routing means all-proxy.
 - Xray is discovered from `PATH` unless `xray_path` is configured. Luch does not install or update Xray in the initial release.
 - Direct links are read from stdin, with terminal echo disabled for interactive input. Credentials never belong in command arguments.
 - `luch check` performs real HTTPS requests through one isolated batch Xray:
@@ -73,11 +81,10 @@ The main experience is:
 - The initial protocol boundary accepts validated share links, starting with `vless://`; arbitrary complete Xray JSON profiles are not accepted.
 - A running Luch manager exposes a private owner-only Unix control socket for
   status, stop, and transactional reload without calling a service manager.
-  Protocol 4 requires an expected runtime-target fingerprint for apply and
-  route requests.
-  Protocol-3 managers support new-CLI status and explicit stop only; new route
-  mutations fail before persistence and require an explicit manager upgrade.
-- `luch run` is a foreground process. Luch does not daemonize and does not control systemd, runit, Turnstile, OpenRC, desktop autostart, or login sessions.
+  Protocol 6 carries bounded private SSH credentials and retains expected
+  target fingerprints for apply/route requests. Protocol 3/4/5 managers support
+  new-CLI status and explicit stop only; mutation requires an explicit upgrade.
+- `luch run` is a foreground process and does not daemonize. Luch does not control systemd, runit, Turnstile, OpenRC, desktop autostart, or login sessions.
 - `luch start` is an implemented detached per-user background mode controlled
   through a private owner-only Unix socket. `stop`, `reload`, `status`, and
   `logs` communicate with that manager without controlling a service manager.
@@ -93,11 +100,17 @@ The main experience is:
   stores or pipes a sudo password and never runs a shell for TUN operations.
 - Firewall mutation, system-proxy mutation, GUI control, LAN gateway behavior,
   and non-loopback listeners remain out of scope.
-- Normal mode implements explicit global direct/proxy egress. Direct uses
-  only a Freedom outbound; absent routing and explicit proxy preserve the
-  previous selected-VLESS rendering. User destination rules remain unimplemented.
-  TUN accepts effective proxy only and rejects direct before helper work.
-  No Russian or other regional policy is enabled by default.
+- Normal mode has independent global direct/proxy mode and named routing
+  profiles. Direct ignores the selected profile and uses Freedom; proxy applies
+  that profile, including an all-direct, all-proxy or destination-split policy.
+  Missing routing preserves all-proxy behavior. Profile/rule names are metadata.
+  TUN accepts only global proxy, an empty all-proxy policy and VLESS; SSH TUN is
+  rejected before helper work. No regional policy or automatic fallback is enabled.
+- SSH uses password or an existing private key, explicit host-key trust and
+  optional saved secrets. It needs no external ssh process, agent or service.
+  The manager owns SSH lifetime independently of mode/profile names. Network
+  failures reconnect; authentication/host-key failures block until correction.
+  Idle traffic is not failure. See the SSH runtime section below.
 - The first approved post-`v0.2.0` routing scenario keeps proxy-aware clients
   permanently configured for the loopback endpoint and lets the owner switch
   the global egress explicitly between the selected proxy and direct host
@@ -114,6 +127,7 @@ The target CLI vocabulary is small and task-oriented:
 
 ```text
 luch add <name>
+luch add --type auto|vless|ssh <name>
 luch list
 luch list <source>
 luch use <source> <number>
@@ -121,6 +135,10 @@ luch status
 luch route
 luch route direct
 luch route proxy
+luch route profile
+luch route profile <name>
+luch config validate
+luch config migrate
 luch start
 luch start --tun
 luch stop
@@ -165,13 +183,14 @@ separate ports, files, and processes. Checking while TUN mode is active is
 rejected until the Stage 6 physical-route isolation proof is complete; this
 prevents a probe from accidentally measuring a path through the active TUN.
 
-## Direct, Routing, And Version Status
+## Direct, Routing, SSH, And Version Status
 
 On 2026-09-08 the owner accepted Stage 1 defaults and explicitly started its
 implementation after planning/context compaction. Stage 1 is implemented and
 verified against source baseline `581a558`; evidence is in document 12.
 The owner subsequently authorized committing Stage 1 and updating this profile.
-Publication and live installation remain separate steps.
+The later SSH/profile implementation and v0.3.0 release are now separately
+approved; live installation and host-network changes remain separately scoped.
 
 `luch route direct` and `luch route proxy` persist the desired action. Stopped
 commands save without starting Luch. With a normal foreground/detached manager,
@@ -187,21 +206,25 @@ unused endpoint. Normal direct follows host routing, including other VPNs;
 it does not force physical-interface bypass. Starting or active Luch TUN rejects
 route commands before saving; TUN startup/reload rejects direct before new
 helper/network operations. Checks continue testing their requested VLESS servers
-through isolated batch outbounds, independently of normal routing.
+through isolated batch outbounds, independently of normal routing. SSH checks
+use their own transports and preserve the same independence.
 
 Ordinary builds now derive `dev-<revision>[-dirty]` from embedded Go metadata,
 with `unknown` when unavailable. An explicitly injected build version wins.
 `version` and `--version` need no application configuration or Xray.
 
-Stage 2 remains a proposal for ordered domain/IP rules, explicit final action,
-and saved rules retained across global overrides. The owner requested a detailed
-explanation of networks and Xray before deciding its exact behavior and start.
-The proposal uses Xray's existing ordered rule matcher and outbound selection;
-Luch would validate user settings and generate Xray configuration. The Luch
-schema, supported matchers and choice of Xray DNS strategy remain proposals.
-`AsIs` avoids extra resolution solely for rule matching; it does not disable
-DNS needed to connect. No `route rules`, rule schema, new release or live
-installation is authorized by Stage 1 implementation.
+Ordered domain/IP routing and separate profiles are implemented. Version 3
+stores mode, selected profile and named policies with an ordered rule list and
+explicit final direct/proxy action. Xray alone matches destinations and chooses
+an exit; Luch validates and renders the policy. Matchers are exact domains,
+domain suffixes, literal IPs and canonical CIDRs. `AsIs` avoids resolution solely
+for rule matching; normal connection DNS still works. No sniffing is enabled.
+Status separates configured/active mode and selected/applied profile.
+
+The old `route rules` command is only version-2 read/write compatibility;
+version 3 uses separate mode/profile commands. Renaming a profile or rule alone
+does not restart Xray or change SSH lifetime. Complete syntax, limits and
+migration examples are in `docs/ROUTING.md`; SSH inputs are in `docs/SSH.md`.
 
 ## Technical Stack
 
@@ -211,8 +234,10 @@ installation is authorized by Stage 1 implementation.
   versions covered by its `run -test` checks. Linux TUN mode requires Xray
   v26.6.22 or newer because that is the first official release with external
   `XRAY_TUN_FD` support; Luch checks this before helper preparation.
-- Normal operation uses the Go standard library plus `golang.org/x/term` for
-  safe hidden terminal input. Xray is installed separately and is not bundled.
+- Normal operation uses the Go standard library, `golang.org/x/term` v0.46.0
+  for hidden terminal input and `golang.org/x/crypto/ssh` v0.57.0 for embedded
+  SSH. The reviewed SSH dependency requires `x/sys` v0.48.0. Xray remains separate.
+  Go supplementary-library BSD notices are in `docs/THIRD_PARTY_NOTICES.md`.
 - The approved TUN distribution adds a second first-party executable,
   `luch-tun-helper`. Its fixed target path is
   `/usr/libexec/luch/luch-tun-helper`; it is installed separately as
@@ -243,6 +268,7 @@ CLI
      ├─ subscription fetcher/parser
      ├─ Xray config renderer
      ├─ background manager and Xray child-process runner
+     ├─ embedded SSH forwarding and liveness adapter
      └─ unprivileged TUN client -> short-lived capability helper
 ```
 
@@ -278,23 +304,34 @@ disk so older strict binaries can still read a default-only config; a custom
 that key. Secrets and subscription URLs require restrictive file permissions.
 Runtime directories and files must not be world-readable.
 
-A present routing section requires `version: 1` and `mode: direct|proxy`; null,
-unknown fields/versions and invalid modes are rejected. The complete config is
-bounded to 64 KiB. Route and port writes use owner-only atomic replacement under
-a shared private config-writer lock. Routing never changes catalog schema.
-Switching from direct back to proxy removes the version-1 direct section.
-Remove any routing section before using a pre-routing strict binary. Config
-reads do not migrate files, and unrelated port writes do not create routing.
+Routing versions 1/2 remain readable; version 3 contains `mode`, `profile`
+and `profiles`. Null, unknown or duplicate fields, invalid modes/policies and
+unknown versions fail validation. The complete config is bounded to 64 KiB.
+There are 1-64 profiles; each has at most 256 rules, 64 values per rule and
+2048 values total. Names contain 1-32 ASCII letters/digits, underscore or hyphen
+and begin with a letter/digit. Each rule has one nonempty matcher array.
+
+Route/port writes use owner-only atomic replacement under a shared config lock.
+`config migrate` explicitly backs up an existing config to
+`config.json.pre-profiles` without overwriting a backup, then preserves effective
+traffic behavior and dormant rules in version 3. A version-3 migration is a
+no-op. Reads and unrelated port writes do not migrate config. `config validate`
+checks all profiles, including inactive ones, without checking connectivity.
+Stop a newer manager before downgrading and restore a compatible config backup.
+
+Routing does not change catalog schema. The first SSH entry writes catalog
+version 2; VLESS-only catalogs remain version 1. Older binaries cannot read an
+SSH catalog. Stable VLESS identities and subscription refresh are preserved.
 
 ## Source And Endpoint Model
 
-- A `Source` is either a named subscription or the reserved `manual` source for standalone links.
+- A `Source` is either a named subscription or the reserved `manual` source for standalone VLESS/SSH connections.
 - An `Endpoint` has stable local identity, display name, protocol, normalized connection fields, source identity, and availability metadata.
 - Endpoint numbers are presentation-only and scoped to one `luch list SOURCE` result. They must never become durable identity.
 - Updating a subscription replaces that source's remote snapshot without mixing endpoints from other sources.
 - User selection must survive harmless subscription renames or reordering when a stable endpoint identity can be derived safely.
 - Subscription downloads are untrusted input: enforce timeouts, size limits, URL validation, parser limits, and non-secret error messages.
-- VLESS support comes first. Later protocols must be added through explicit adapters and tests, not scattered conditionals.
+- VLESS and SSH have explicit input/runtime adapters. Additional protocols require explicit adapters and tests.
 
 ## Runtime Contract
 
@@ -360,6 +397,35 @@ Runtime diagnostics are discarded; validation diagnostics are bounded and
 redacted. The workflow never writes catalog state or invokes runtime control
 other than read-only active-mode inspection.
 
+## SSH Runtime Contract
+
+The CLI accepts `add [--type auto|vless|ssh] NAME`; existing subscription commands
+remain unchanged. Terminal SSH setup collects host, default port 22, user,
+password or private-key path, and either a known_hosts file or explicitly
+accepted host-key fingerprint. Inspection happens before authentication. JSON
+stdin accepts strict bounded structured input with an explicit trusted host
+key or known_hosts path. OpenSSH aliases, ProxyJump and an SSH agent are deferred.
+
+Xray routes proxied TCP into the embedded SSH bridge on an ephemeral loopback
+listener. SSH forwards destinations without knowing routing policy. Transport
+opens on demand and is shared; mode/profile changes retain it. Committed endpoint
+replacement and stop close old resources; failed apply retains the previous
+transport. Existing TCP streams cannot survive a disconnected SSH transport.
+
+Keepalive is every 15 seconds with a 5-second response timeout; any SSH reply
+confirms liveness. Network failures retry with 1-second exponential backoff,
+capped at 30 seconds. Authentication and host-key errors block retries. Explicit
+reload retries corrected credentials or rereads key/known_hosts files.
+
+Saving a password/passphrase is opt-in and unencrypted, in owner-only files.
+Unsaved secrets cross an inherited private pipe or owner-only Unix socket;
+never argv, environment, public status/logs or generated Xray config. Secrets
+are bounded to 1024 bytes, private control frames to 4 KiB, key files to 1 MiB
+and structured SSH input to 64 KiB. The bridge bounds accepted connections to
+128 and outstanding SSH channel opens to 64, including canceled pending opens.
+Independent check transports share the existing 14+1-second budget; actual
+secret-input time is excluded, while other preparation remains inside it.
+
 ## Network Contract
 
 - Xray listens only on `127.0.0.1:10808`.
@@ -378,8 +444,9 @@ other than read-only active-mode inspection.
 - TUN route capture and Xray traffic routing are separate layers. TUN retains
   one selected proxy outbound, so captured public traffic is proxied unless a
   more-specific host route kept it outside TUN. Normal mode can explicitly use
-  direct or proxy for all traffic entering its local listener. Destination
-  rules and TUN direct remain deferred.
+  direct or profile-based exits for traffic entering its local listener. TUN
+  direct/rules and SSH TUN remain deferred. SOCKS UDP is rejected for mixed-exit
+  policies or any active SSH proxy exit; single-exit direct/VLESS retains UDP.
 - System resolver configuration is unchanged in the first TUN slice. Public
   resolver traffic follows normal route selection, while a loopback or LAN DNS
   service can remain local/direct; status must not describe this as leak-free
@@ -436,10 +503,11 @@ explicit route-mutation gate.
 
 Published Git tag `v0.2.0` identifies commit `210d4f5`, not current `main` or
 the later bounded-check change. Its tagged build reports `luch v0.2.0`.
-Ordinary builds use the embedded revision fallback implemented in document 12.
-The verified development artifact reports `luch dev-581a5584d328-dirty`; it is
-not a tagged release. Existing build-release version injection keeps precedence.
-A separate GitHub Release page/artifact upload has not been verified.
+Ordinary builds use the embedded revision fallback; build-release injects the
+Git description with precedence. The owner approved v0.3.0 for SSH and routing
+profiles. Its pushed annotated Git tag is the canonical publication marker;
+paired build metadata and checksums identify its artifacts. A separate GitHub
+Release page/asset upload requires independent publication evidence.
 
 Go is the only build tool currently required. Xray is a separate runtime
 dependency. Its discovery is implemented; TUN mode enforces v26.6.22 or newer
@@ -468,7 +536,7 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 ## Current Implementation Status
 
 - The source tree, command, and stable local Go module identity are named `luch`; repository hosting is independent from internal imports.
-- The command implements manual VLESS management, named subscription
+- The command implements manual VLESS/SSH management, named subscription
   add/update/remove, source-first list/use/status, three-form non-mutating real
   endpoint checks, and foreground `luch run` with the approved `10808` default.
 - XDG configuration, path resolution, durable catalog storage, private generated Xray configuration, single-run locking, port preflight, Xray validation, signal forwarding, and child exit propagation are implemented.
@@ -487,16 +555,22 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   including SIGKILL/reaping when SIGTERM is ignored. Real-Xray mixed results
   prove row mapping; 2000-row rendering and core validation pass. Catalog-lock
   contention and control-socket waits honor the caller's check deadline.
-- Normal direct/proxy switching, persistent version-1 routing, configured/active
-  status, endpoint-independent direct, stale-apply rejection, safe protocol-3
-  status/stop compatibility, TUN exclusion, and embedded build-version fallback
-  are implemented and verified. Real Xray v26.6.22 passes direct/proxy SOCKS TCP,
-  HTTP and UDP traffic with distinguishable local receivers; failed VLESS never
-  reaches the direct receiver. The isolated CLI smoke covers foreground and
-  detached switching, restart persistence and owned cleanup. Full tests, race,
-  vet, module diff and normal/TUN schema checks pass. The owner authorized the
-  Stage 1 commit and profile update; installation remains separate, and
-  destination rules remain for discussion.
+- Global direct/proxy mode, separate named profiles, ordered destination
+  routing, explicit version-3 migration, config validation and profile-aware
+  status are implemented. Real Xray v26.6.22 verifies TCP/HTTP routing and
+  no direct fallback. Mixed-exit SOCKS UDP is explicitly rejected because Xray
+  can retain one outbound for an entire UDP association. Single-exit VLESS and
+  direct UDP still work. Legacy schemas and protocol 3/4/5 status/stop are covered.
+- Embedded SSH password/encrypted-key authentication, trust, private credential
+  handoff, liveness/reconnect, rollback, profile independence and stop are tested.
+  Real Xray HTTP/SOCKS, HTTPS checks and a compiled detached CLI scenario pass.
+  Full regular/race suites, vet, module verification and CLI/helper builds pass.
+  The complete disposable TUN laboratory passes on source commit `36ffe10`.
+  An owner-host HTTPS readiness attempt timed out; the owner reports no working
+  external VLESS endpoint and explicitly waived repeating it for v0.3.0.
+  The cause remains unconfirmed; this smoke is incomplete, not successful.
+  Read-only inspection confirmed stopped state and no TUN interface/split routes.
+  No more owner-host tests or network changes are authorized now.
 - Detached `start`, private control status, manual reload with rollback, stop,
   and bounded lifecycle logs are implemented as recorded in
   `docs/04-background-runtime.md`. `use` stores a stable desired selection and
@@ -557,11 +631,12 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   results; no automatic switching policy is currently approved.
 - Active-TUN checks remain deferred until Stage 6 proves that every probe's
   server connection is bound to the pre-TUN physical path.
-- Owner review of document 12's D7-D11: explicit rules activation, schema/limits,
-  and whether to use destination-only matching without extra DNS. These remain
-  proposals; the owner requested clearer Xray/DNS explanations. Broader
-  category-asset lifecycle and verified
-  TUN domain visibility remain deferred. No regional default is approved.
+- Category-asset lifecycle, TUN domain visibility, SSH UDP/TUN, block mode,
+  OpenSSH aliases/ProxyJump, agent integration and profile editing UI remain
+  deferred. No regional default is approved.
+- Exact cause of the v0.3.0 owner-host HTTPS readiness timeout is unconfirmed;
+  further external VLESS verification needs a working endpoint and an explicitly
+  agreed time that does not disrupt the owner's parallel Internet work.
 - Whether TUN support expands beyond the initial Linux 5.10+ x86_64 baseline
   after portable code and cross-build checks pass. Normal proxy-mode platform
   support is unchanged.
@@ -609,13 +684,16 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   for separately approved routing implementation.
 - [x] Stable loopback `direct`/`proxy` egress switching is approved as the first
   routing scenario, separate from endpoint selection and normal/TUN mode.
-- [ ] Configurable traffic routing separately designed, approved, and implemented.
+- [x] Configurable traffic routing separately designed, approved, and implemented.
 - [x] v0.2.0 release gate passes and its published Git tag is verified.
 - [x] Detailed Direct/Proxy, version and ordered-routing draft prepared for
   discussion in document 12 under planning-only authorization.
 - [x] Owner accepts the Stage 1 plan and explicitly starts implementation.
 - [x] Direct/Proxy and build-version fallback implemented and verified.
 - [x] Owner authorizes committing Stage 1 and updating the project profile.
-- [ ] Ordered-routing stage reviewed, separately started and accepted.
+- [x] Ordered routing and separate mode/profile model approved and implemented.
+- [x] Embedded SSH, trust, credentials, reconnect and independent checks implemented.
+- [x] Owner authorizes README/profile reconciliation and v0.3.0 release.
+- [x] Owner waives further v0.3.0 host smoke; incomplete external verification recorded.
 - [x] Approved core redesign implemented and verified; deferred features remain explicitly out of the first repository milestone.
 - [x] README status warning removed after the documented standalone run target was verified.
