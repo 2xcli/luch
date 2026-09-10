@@ -61,6 +61,7 @@ type Runtime struct {
 // Lease owns the single-runtime lock for one foreground or background manager.
 // It may replace Xray sessions while retaining exclusive ownership across reloads.
 type Lease struct {
+	ssh     []sshEntry
 	runtime *Runtime
 	unlock  func()
 	mu      sync.Mutex
@@ -385,6 +386,10 @@ func (l *Lease) StartTargetContext(
 		return nil, errors.New("Xray session is already active")
 	}
 	r := l.runtime
+	target, err := l.prepareSSHLocked(target)
+	if err != nil {
+		return nil, err
+	}
 	data, err := RenderTarget(target)
 	if err != nil {
 		return nil, err
@@ -460,6 +465,12 @@ func (l *Lease) ValidateTargetContext(ctx context.Context, target application.Ru
 	}
 	l.mu.Unlock()
 	r := l.runtime
+	l.mu.Lock()
+	target, err := l.prepareSSHLocked(target)
+	l.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	data, err := RenderTarget(target)
 	if err != nil {
 		return err
@@ -492,6 +503,7 @@ func (l *Lease) Close() error {
 		return errors.New("cannot close Xray runtime lease while a session is active")
 	}
 	l.closed = true
+	l.closeTransportsLocked()
 	l.unlock()
 	return nil
 }

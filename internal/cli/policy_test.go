@@ -43,13 +43,13 @@ func TestPolicyCLIActivationSummaryOverridesAndFailedApply(t *testing.T) {
 	if !strings.Contains(out.String(), "remains stopped") {
 		t.Fatal(out.String())
 	}
-	control.active = &application.ActiveRuntime{Route: domain.RouteRules, Mode: application.RuntimeModeNormal, RuleCount: 1, DefaultRoute: domain.RouteDirect, PolicyFingerprint: policy.Fingerprint(), StartedAt: time.Now()}
+	control.active = &application.ActiveRuntime{Route: domain.RouteProxy, Profile: "rules", Mode: application.RuntimeModeNormal, RuleCount: 1, DefaultRoute: domain.RouteDirect, PolicyFingerprint: policy.Fingerprint(), StartedAt: time.Now()}
 	for _, command := range []string{"route", "status"} {
 		out.Reset()
 		if err := a.Run([]string{command}); err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"Configured route: rules", "Active route: rules", "Routing: applied", "Saved rules: 1", "Active rules: 1", "default: direct"} {
+		for _, want := range []string{"Configured mode: proxy", "Active mode: proxy", "Routing profile: rules", "Active profile: rules (1 rules", "default: direct"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("missing %q: %s", want, out)
 			}

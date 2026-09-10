@@ -76,6 +76,22 @@ func (c *Controller) Start(mode application.RuntimeMode) (application.ActiveRunt
 		return application.ActiveRuntime{}, fmt.Errorf("create background readiness pipe: %w", err)
 	}
 	defer readyRead.Close()
+	credentialRead, credentialWrite, err := os.Pipe()
+	if err != nil {
+		readyWrite.Close()
+		return application.ActiveRuntime{}, err
+	}
+	defer credentialRead.Close()
+	data, err := c.credentialBytes()
+	if err == nil {
+		_ = credentialWrite.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		_, err = credentialWrite.Write(data)
+	}
+	credentialWrite.Close()
+	if err != nil {
+		readyWrite.Close()
+		return application.ActiveRuntime{}, err
+	}
 	nullInput, err := os.Open(os.DevNull)
 	if err != nil {
 		readyWrite.Close()
@@ -92,7 +108,7 @@ func (c *Controller) Start(mode application.RuntimeMode) (application.ActiveRunt
 	command.Stdin = nullInput
 	command.Stdout = logOutput
 	command.Stderr = logOutput
-	command.ExtraFiles = []*os.File{readyWrite}
+	command.ExtraFiles = []*os.File{readyWrite, credentialRead}
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := command.Start(); err != nil {
 		readyWrite.Close()
@@ -158,7 +174,7 @@ func (c *Controller) Reload() (application.ActiveRuntime, error) {
 	if active != nil && active.LegacyRouting {
 		return application.ActiveRuntime{}, errors.New("running Luch uses an older control protocol; explicitly stop it and start the new binary before reloading")
 	}
-	response, err := c.client().call("reload")
+	response, err := c.client().callRequest(controlRequest{Version: controlProtocolVersion, Command: "reload", Credential: c.credential()})
 	if isNotRunning(err) {
 		return application.ActiveRuntime{}, errors.New("Luch is not running")
 	}
@@ -176,7 +192,7 @@ func (c *Controller) ApplySelection(expectedEndpointID string) (*application.Act
 	if err != nil {
 		return nil, err
 	}
-	response, err := c.client().applySelection(expectedEndpointID, target.Fingerprint())
+	response, err := c.client().callRequest(controlRequest{Version: controlProtocolVersion, Command: "apply", ExpectedEndpointID: expectedEndpointID, ExpectedTarget: target.Fingerprint(), Credential: c.credential()})
 	if isNotRunning(err) {
 		return nil, errors.New("Luch stopped before the selected server could be applied")
 	}
@@ -191,7 +207,7 @@ func (c *Controller) AcquireRouteGuard() (application.CheckGuard, error) {
 }
 
 func (c *Controller) ApplyRoute(expectedTarget string) (*application.ActiveRuntime, error) {
-	response, err := c.client().callRequest(controlRequest{Version: controlProtocolVersion, Command: "route", ExpectedTarget: expectedTarget})
+	response, err := c.client().callRequest(controlRequest{Version: controlProtocolVersion, Command: "route", ExpectedTarget: expectedTarget, Credential: c.credential()})
 	if isNotRunning(err) {
 		return nil, errors.New("Luch stopped before route could be applied")
 	}

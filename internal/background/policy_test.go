@@ -40,7 +40,7 @@ func TestPolicyLifecycleOverridesStaleApplyAndExactRollback(t *testing.T) {
 	ready, done := f.startManager(t)
 	defer stopRouteFixture(t, f, done)
 	control := NewController(f.paths, f.service, nil, nil)
-	if ready.Active.Route != domain.RouteRules || ready.Active.RuleCount != 1 || ready.Active.EndpointID != "" || ready.Active.PolicyFingerprint != p.Fingerprint() {
+	if ready.Active.Route != domain.RouteProxy || ready.Active.Profile != "rules" || ready.Active.RuleCount != 1 || ready.Active.EndpointID != "" || ready.Active.PolicyFingerprint != p.Fingerprint() {
 		t.Fatal("incorrect active policy summary")
 	}
 	if _, err := f.service.AddManual("bad", testLink("fail.example", "bad")); err != nil {
@@ -95,8 +95,8 @@ func TestPolicyLifecycleOverridesStaleApplyAndExactRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		settings, _ := f.service.Settings()
-		if settings.Policy.Rules[0].Match.Domains[0] != "dormant.test" {
+		config, _ := f.settings.Read()
+		if config.Routing.Rules[0].Match.Domains[0] != "dormant.test" {
 			t.Fatal("override lost saved rules")
 		}
 	}

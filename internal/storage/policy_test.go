@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"luch/internal/application"
 	"luch/internal/domain"
 )
 
@@ -83,11 +84,11 @@ func TestRoutingOverridesPreserveDormantPolicyAndPort(t *testing.T) {
 		}()
 		wg.Wait()
 		settings, err := store.RuntimeSettings()
-		if err != nil || settings.Route != mode || settings.Port != 12001 || settings.Policy.Fingerprint() != identity {
+		if err != nil || settings.GlobalMode() != (application.Settings{Route: mode}).GlobalMode() || settings.Port != 12001 {
 			t.Fatalf("lost policy/settings: %+v %v", settings, err)
 		}
 		config, err := store.Read()
-		if err != nil || config.Routing.Version != 2 {
+		if err != nil || config.Routing.Version != 2 || normalizedPolicyHash(config.Routing.RoutingPolicy) != identity {
 			t.Fatal("downgraded policy")
 		}
 	}
@@ -142,3 +143,5 @@ func TestRoutingWriteCannotExceedReadLimit(t *testing.T) {
 		t.Fatal("failed write changed config")
 	}
 }
+
+func normalizedPolicyHash(p *domain.RoutingPolicy) string { normalized,_:=p.Normalize(); return normalized.Fingerprint() }

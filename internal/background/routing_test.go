@@ -379,7 +379,7 @@ func TestOldMutationsRejectedByNewManager(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	ready, done := f.startManager(t)
 	defer stopRouteFixture(t, f, done)
-	for _, version := range []int{3, 4, 6} {
+	for _, version := range []int{3, 4, 5, controlProtocolVersion + 1} {
 		for _, command := range []string{"reload", "apply", "route", "stop"} {
 			if _, err := f.client.callRequest(controlRequest{Version: version, Command: command}); err == nil {
 				t.Fatalf("accepted old %s", command)

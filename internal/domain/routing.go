@@ -188,3 +188,16 @@ func (p *RoutingPolicy) Fingerprint() string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
+
+// SemanticFingerprint excludes labels while retaining rule order and actions.
+func (p *RoutingPolicy) SemanticFingerprint() string {
+	if p == nil {
+		return ""
+	}
+	copy := *p
+	copy.Rules = append([]RoutingRule{}, p.Rules...)
+	for i := range copy.Rules {
+		copy.Rules[i].Name = ""
+	}
+	return copy.Fingerprint()
+}

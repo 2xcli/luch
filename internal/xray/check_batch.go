@@ -14,6 +14,8 @@ import (
 	"syscall"
 
 	"luch/internal/application"
+	"luch/internal/domain"
+	"luch/internal/sshproxy"
 )
 
 type checkRow struct {
@@ -23,6 +25,7 @@ type checkRow struct {
 }
 
 type preparedCheck struct {
+	ssh          []*sshproxy.Bridge
 	runtime      *Runtime
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -75,7 +78,21 @@ func (r *Runtime) PrepareCheck(ctx context.Context, requests []application.Probe
 			continue
 		}
 		// Decode before reserving a port, so invalid rows consume no listeners.
-		endpointDoc, err := renderDocument(request.Endpoint, 1, nil)
+		bridgeAddress := ""
+		if request.Endpoint.Protocol == domain.ProtocolSSH {
+			if request.Endpoint.SSH == nil {
+				row.err = application.NewProbeError(application.ProbeFailureNetwork, errors.New("missing SSH settings"))
+				continue
+			}
+			bridge, bridgeErr := sshproxy.New(ctx, *request.Endpoint.SSH)
+			if bridgeErr != nil {
+				row.err = application.NewProbeError(application.ProbeFailureNetwork, errors.New("invalid SSH settings or credentials"))
+				continue
+			}
+			batch.ssh = append(batch.ssh, bridge)
+			bridgeAddress = bridge.Address()
+		}
+		endpointDoc, err := renderDocument(request.Endpoint, 1, nil, bridgeAddress)
 		if err != nil {
 			row.err = application.NewProbeError(application.ProbeFailureXray, errors.New("render check endpoint"))
 			continue
@@ -172,6 +189,9 @@ func (b *preparedCheck) Probe(ctx context.Context, index int) (application.Probe
 func (b *preparedCheck) Close() error {
 	b.closeOnce.Do(func() {
 		b.cancel()
+		for _, bridge := range b.ssh {
+			bridge.Close()
+		}
 		if b.session != nil {
 			// Leave half the reserve for reaping, closing and file cleanup.
 			b.closeErr = b.session.Stop(application.CheckCleanupReserve / 2)

@@ -41,7 +41,7 @@ func TestStateCompatibilityBoundaryKeepsVersionOneAndRejectsUnknown(t *testing.T
 	if string(before) != string(after) {
 		t.Fatalf("version 1 migration changed state: before=%s after=%s", before, after)
 	}
-	if _, err := migrateState(stateDTO{Version: 2}); err == nil {
+	if _, err := migrateState(stateDTO{Version: 3}); err == nil {
 		t.Fatal("unknown future state version was accepted")
 	}
 }

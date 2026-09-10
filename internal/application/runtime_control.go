@@ -61,24 +61,28 @@ type StoppedTUNStatus struct {
 // ActiveRuntime is the safe, credential-free snapshot exposed by the private
 // local control protocol.
 type ActiveRuntime struct {
-	Route             domain.RouteMode `json:"route,omitempty"`
-	LegacyRouting     bool             `json:"-"`
-	LegacyVersion     int              `json:"-"`
-	PolicyFingerprint string           `json:"policy_fingerprint,omitempty"`
-	RuleCount         int              `json:"rule_count,omitempty"`
-	DefaultRoute      domain.RouteMode `json:"default_route,omitempty"`
-	Source            string           `json:"source"`
-	Server            string           `json:"server"`
-	EndpointID        string           `json:"endpoint_id"`
-	Port              int              `json:"port"`
-	XrayPath          string           `json:"xray_path"`
-	StartedAt         time.Time        `json:"started_at"`
-	Mode              RuntimeMode      `json:"mode"`
-	Health            RuntimeHealth    `json:"health"`
-	TUNInterface      string           `json:"tun_interface,omitempty"`
-	IPv4Routing       RoutingState     `json:"ipv4_routing,omitempty"`
-	IPv6Routing       RoutingState     `json:"ipv6_routing,omitempty"`
-	DNSPolicy         DNSPolicy        `json:"dns_policy,omitempty"`
+	SSHState             string           `json:"ssh_state,omitempty"`
+	SSHError             string           `json:"ssh_error,omitempty"`
+	CredentialEndpointID string           `json:"credential_endpoint_id,omitempty"`
+	Profile              string           `json:"profile,omitempty"`
+	Route                domain.RouteMode `json:"route,omitempty"`
+	LegacyRouting        bool             `json:"-"`
+	LegacyVersion        int              `json:"-"`
+	PolicyFingerprint    string           `json:"policy_fingerprint,omitempty"`
+	RuleCount            int              `json:"rule_count,omitempty"`
+	DefaultRoute         domain.RouteMode `json:"default_route,omitempty"`
+	Source               string           `json:"source"`
+	Server               string           `json:"server"`
+	EndpointID           string           `json:"endpoint_id"`
+	Port                 int              `json:"port"`
+	XrayPath             string           `json:"xray_path"`
+	StartedAt            time.Time        `json:"started_at"`
+	Mode                 RuntimeMode      `json:"mode"`
+	Health               RuntimeHealth    `json:"health"`
+	TUNInterface         string           `json:"tun_interface,omitempty"`
+	IPv4Routing          RoutingState     `json:"ipv4_routing,omitempty"`
+	IPv6Routing          RoutingState     `json:"ipv6_routing,omitempty"`
+	DNSPolicy            DNSPolicy        `json:"dns_policy,omitempty"`
 }
 
 type RuntimeControl interface {

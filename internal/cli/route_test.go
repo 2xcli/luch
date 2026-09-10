@@ -39,7 +39,7 @@ func TestRouteCLIStoppedUsageAndReadOnlySummary(t *testing.T) {
 	if err := a.Run([]string{"route"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Configured route: direct") || !strings.Contains(out.String(), "Active route: stopped") {
+	if !strings.Contains(out.String(), "Configured mode: direct") || !strings.Contains(out.String(), "Active mode: stopped") {
 		t.Fatal(out.String())
 	}
 	if err := a.Run([]string{"route", "proxy"}); err == nil || ExitCode(err) != 1 {
@@ -72,7 +72,7 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 	if err := a.Run([]string{"route", "direct"}); err == nil {
 		t.Fatal("expected failure")
 	}
-	if !strings.Contains(out.String(), "Configured route: direct") || !strings.Contains(out.String(), "Active route: proxy") {
+	if !strings.Contains(out.String(), "Configured mode: direct") || !strings.Contains(out.String(), "Active mode: proxy") {
 		t.Fatal(out.String())
 	}
 	out.Reset()
@@ -86,7 +86,7 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 		if len(hash) != 64 {
 			t.Error("missing consistency token")
 		}
-		control.active = &application.ActiveRuntime{Mode: application.RuntimeModeNormal, Route: domain.RouteDirect, StartedAt: control.active.StartedAt.Add(time.Second)}
+		control.active = &application.ActiveRuntime{Mode: application.RuntimeModeNormal, Route: domain.RouteDirect, Profile: "default", StartedAt: control.active.StartedAt.Add(time.Second)}
 		return control.active, nil
 	}
 	out.Reset()
@@ -108,7 +108,7 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 	if err := a.Run([]string{"route"}); err == nil {
 		t.Fatal("unknown reported success")
 	}
-	if !strings.Contains(out.String(), "Active route: unknown") || strings.Contains(out.String(), "stopped") {
+	if !strings.Contains(out.String(), "Active mode: unknown") || strings.Contains(out.String(), "stopped") {
 		t.Fatal(out.String())
 	}
 }

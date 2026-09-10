@@ -76,6 +76,8 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 		return err
 	}
 	defer lease.Close()
+	defer lease.CloseTransports()
+	defer m.service.RetainSSHSecret("")
 	if mode == application.RuntimeModeTUN {
 		guard, err := runtimeguard.AcquireTUN(m.paths.RuntimeDir)
 		if err != nil {
@@ -163,8 +165,15 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 			}
 			switch request.Command {
 			case "status":
+				active.SSHState, active.SSHError = lease.SSHStatus(target.Endpoint)
 				_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, OK: true, Active: &active})
 			case "reload", "apply", "route":
+				restoreCredential, credentialErr := m.acceptCredential(request.Credential)
+				if credentialErr != nil {
+					_ = writeControlResponse(result.connection, controlResponse{Version: controlProtocolVersion, Error: credentialErr.Error(), Active: &active})
+					result.connection.Close()
+					continue
+				}
 				ctx, cancel := operationContext(request.Command, mode)
 				newSession, newTarget, newActive, reloadErr, fatal := m.reload(
 					ctx, lease, session, target, active, request.ExpectedEndpointID, request.ExpectedTarget,
@@ -172,6 +181,7 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 				cancel()
 				session, target, active = newSession, newTarget, newActive
 				if reloadErr != nil {
+					restoreCredential()
 					response := controlResponse{Version: controlProtocolVersion, Error: reloadErr.Error(), Active: &active}
 					if fatal {
 						response.Active = nil
@@ -188,6 +198,7 @@ func (m *manager) serve(notify func(controlResponse)) (returnErr error) {
 			case "stop":
 				ctx, cancel := operationContext("stop", mode)
 				stopErr := session.StopContext(ctx, proxyStopTimeout)
+				lease.CloseTransports()
 				cancel()
 				session = nil
 				if stopErr != nil {
@@ -611,7 +622,13 @@ func (m *manager) reload(
 	currentActive application.ActiveRuntime,
 	expectedEndpointID string,
 	expectedTargets ...string,
-) (*xray.Session, application.RuntimeTarget, application.ActiveRuntime, error, bool) {
+) (outSession *xray.Session, outTarget application.RuntimeTarget, outActive application.ActiveRuntime, outErr error, fatal bool) {
+	defer func() {
+		lease.KeepEndpoint(outTarget.Endpoint)
+		if outErr == nil {
+			m.service.RetainSSHSecret(outTarget.Endpoint.ID)
+		}
+	}()
 	candidate, err := m.runtimeTarget(ctx, expectedEndpointID, expectedTargets...)
 	if err != nil {
 		_ = m.log.event("reload_rejected", "error", err.Error())
@@ -619,7 +636,14 @@ func (m *manager) reload(
 	}
 	if targetsEqual(candidate, currentTarget) {
 		_ = m.log.event("reload_unchanged")
-		return currentSession, currentTarget, currentActive, nil, false
+		if expectedEndpointID == "" && (len(expectedTargets) == 0 || expectedTargets[0] == "") {
+			if err := lease.RetryBlockedSSH(candidate.Endpoint); err != nil {
+				return currentSession, currentTarget, currentActive, err, false
+			}
+		}
+		updated := activeRuntime(candidate, m.runtimeMode())
+		updated.StartedAt = currentActive.StartedAt
+		return currentSession, candidate, updated, nil, false
 	}
 	if err := lease.ValidateTargetContext(ctx, candidate, currentTarget.Settings.Port); err != nil {
 		_ = m.log.event("reload_rejected", "error", err.Error())
@@ -669,7 +693,8 @@ func targetsEqual(left, right application.RuntimeTarget) bool { return left.Equa
 
 func activeRuntime(target application.RuntimeTarget, mode application.RuntimeMode) application.ActiveRuntime {
 	active := application.ActiveRuntime{
-		Route:      target.Settings.Route.Effective(),
+		Route:      target.Settings.GlobalMode(),
+		Profile:    target.Settings.Profile,
 		Source:     target.Selection.Source,
 		Server:     target.Selection.Name,
 		EndpointID: target.Selection.EndpointID,
@@ -679,10 +704,16 @@ func activeRuntime(target application.RuntimeTarget, mode application.RuntimeMod
 		Mode:       mode,
 		Health:     application.RuntimeHealthReady,
 	}
-	if active.Route == domain.RouteRules {
+	if target.Endpoint.Protocol == domain.ProtocolSSH {
+		active.SSHState = "idle"
+	}
+	if target.Settings.PolicyEnabled() {
 		active.RuleCount = len(target.Settings.Policy.Rules)
 		active.DefaultRoute = target.Settings.Policy.Default
 		active.PolicyFingerprint = target.Settings.Policy.Fingerprint()
+	}
+	if target.Endpoint.SSH != nil && (target.Endpoint.SSH.Secret.Password != "" || target.Endpoint.SSH.Secret.Passphrase != "") {
+		active.CredentialEndpointID = target.Endpoint.ID
 	}
 	if !target.Settings.NeedsProxy() {
 		active.Source, active.Server, active.EndpointID = "", "", ""

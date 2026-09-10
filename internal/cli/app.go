@@ -27,13 +27,15 @@ func (e usageError) Error() string { return e.message }
 type secretReader func(prompt string) (string, error)
 
 type App struct {
-	input      *bufio.Reader
-	out        io.Writer
-	errOut     io.Writer
-	version    string
-	readSecret secretReader
-	service    *application.Service
-	control    application.RuntimeControl
+	terminalFile *os.File
+	promptTime   time.Duration
+	input        *bufio.Reader
+	out          io.Writer
+	errOut       io.Writer
+	version      string
+	readSecret   secretReader
+	service      *application.Service
+	control      application.RuntimeControl
 }
 
 func New(
@@ -84,10 +86,7 @@ func (a *App) Run(args []string) error {
 		_, err := fmt.Fprintf(a.out, "luch %s\n", a.version)
 		return err
 	case "add":
-		if len(args) != 2 {
-			return usage("usage: luch add NAME")
-		}
-		return a.add(args[1])
+		return a.addCommand(args[1:])
 	case "list":
 		if len(args) > 2 {
 			return usage("usage: luch list [SOURCE]")
@@ -184,7 +183,7 @@ func (a *App) listSources() error {
 	for _, source := range sources {
 		kind := "subscription"
 		if source.Kind == domain.SourceManual {
-			kind = "links"
+			kind = "manual"
 		}
 		selected := source.Selected
 		if selected == "" {
@@ -223,7 +222,7 @@ func (a *App) listEndpoints(sourceName string) error {
 }
 
 func (a *App) use(sourceName string, number int) error {
-	result, applyErr := a.service.UseAndApply(sourceName, number, a.control)
+	result, applyErr := a.service.UseAndPrepare(sourceName, number, a.control, func(mode application.RuntimeMode) error { return a.runtimeCredentials(mode, "", 0) })
 	selected := result.Selection
 	if selected.EndpointID == "" {
 		return applyErr
@@ -235,8 +234,8 @@ func (a *App) use(sourceName string, number int) error {
 		return applyErr
 	}
 	if !result.ManagerRunning {
-		if settings, err := a.service.Settings(); err == nil && settings.Route == domain.RouteRules {
-			_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Saved route remains rules; Luch remains stopped.\n", selected.Source, selected.Name)
+		if settings, err := a.service.Settings(); err == nil && settings.PolicyEnabled() && !settings.NeedsProxy() {
+			_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Saved routing profile is unchanged; Luch remains stopped.\n", selected.Source, selected.Name)
 			return errors.Join(applyErr, err)
 		}
 		if settings, err := a.service.Settings(); err == nil && settings.Route == domain.RouteDirect {
@@ -253,8 +252,8 @@ func (a *App) use(sourceName string, number int) error {
 			return err
 		}
 		if result.Active != nil {
-			if result.Active.Route == domain.RouteRules && result.Active.EndpointID == "" {
-				_, err := fmt.Fprintln(a.out, "Active route remains rules; the active policy uses no proxy server.")
+			if result.Active.Route == domain.RouteProxy && result.Active.EndpointID == "" {
+				_, err := fmt.Fprintln(a.out, "Active routing profile is unchanged; the active policy uses no proxy server.")
 				return errors.Join(applyErr, err)
 			}
 			if result.Active.Route == domain.RouteDirect {
@@ -271,8 +270,8 @@ func (a *App) use(sourceName string, number int) error {
 		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy routing. Active route remains direct.\n", selected.Source, selected.Name)
 		return err
 	}
-	if result.Active != nil && result.Active.Route == domain.RouteRules {
-		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Active route remains rules.\n", selected.Source, selected.Name)
+	if result.Active != nil && result.Active.Profile != "" && result.Active.Route == domain.RouteProxy {
+		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Active routing profile is unchanged.\n", selected.Source, selected.Name)
 		return err
 	}
 	_, err := fmt.Fprintf(a.out, "Selected and applied [%s] %s.\n", selected.Source, selected.Name)
@@ -294,11 +293,21 @@ func (a *App) status() error {
 	}
 	active, err := a.control.Active()
 	if err != nil {
-		_, writeErr := fmt.Fprintf(a.out, "Configured route: %s\nActive route: unknown\n", configured.Route)
+		_, writeErr := fmt.Fprintf(a.out, "Configured mode: %s\nActive mode: unknown\n", configured.Route)
 		return errors.Join(err, writeErr)
 	}
-	if err := a.printRouteSummary(application.Settings{Route: configured.Route, Policy: configured.Policy}, active); err != nil {
+	if err := a.printRouteSummary(application.Settings{Route: configured.Route, Policy: configured.Policy, Profile: configured.Profile}, active); err != nil {
 		return err
+	}
+	if active != nil && active.SSHState != "" {
+		if _, err := fmt.Fprintf(a.out, "SSH: %s\n", active.SSHState); err != nil {
+			return err
+		}
+		if active.SSHError != "" {
+			if _, err := fmt.Fprintf(a.out, "SSH error: %s\n", active.SSHError); err != nil {
+				return err
+			}
+		}
 	}
 	if active == nil {
 		if _, err = fmt.Fprintf(a.out, "Luch: stopped\nConfigured proxy: %s\nXray: %s\nSelected server: %s\n",
@@ -314,7 +323,7 @@ func (a *App) status() error {
 	if active.Mode == application.RuntimeModeTUN {
 		return a.tunStatus(configured, selected, active)
 	}
-	if active.Route == domain.RouteDirect || active.Route == domain.RouteRules && active.EndpointID == "" {
+	if active.Route == domain.RouteDirect || active.Route == domain.RouteProxy && active.EndpointID == "" {
 		_, err := fmt.Fprintf(a.out, "Luch: running\nActive server: none (direct)\nSelected server: %s\nActive proxy: 127.0.0.1:%d\nConfigured proxy: %s\nActive Xray: %s\nConfigured Xray: %s\n", selected, active.Port, configured.ProxyAddress, active.XrayPath, configured.XrayPath)
 		return err
 	}
@@ -393,6 +402,9 @@ func (a *App) printStoppedTUNStatus(status application.StoppedTUNStatus) error {
 }
 
 func (a *App) run() error {
+	if err := a.runtimeCredentials(application.RuntimeModeNormal, "", 0); err != nil {
+		return err
+	}
 	if a.control != nil {
 		return a.control.RunForeground()
 	}
@@ -400,7 +412,7 @@ func (a *App) run() error {
 	if err != nil {
 		return err
 	}
-	if settings.Route == domain.RouteDirect || settings.Route == domain.RouteRules {
+	if !settings.NeedsProxy() {
 		if _, err := fmt.Fprintf(a.out, "Route: %s.\n", settings.Route); err != nil {
 			return err
 		}
@@ -418,6 +430,9 @@ func (a *App) run() error {
 func (a *App) start(mode application.RuntimeMode) error {
 	if a.control == nil {
 		return errors.New("background runtime control is not configured")
+	}
+	if err := a.runtimeCredentials(mode, "", 0); err != nil {
+		return err
 	}
 	active, err := a.control.Start(mode)
 	if err != nil {
@@ -442,8 +457,8 @@ func (a *App) start(mode application.RuntimeMode) error {
 			ipv4, ipv6, dns)
 		return err
 	}
-	if active.Route == domain.RouteRules {
-		_, err := fmt.Fprintf(a.out, "Started rules on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
+	if active.Profile != "" && active.Route == domain.RouteProxy {
+		_, err := fmt.Fprintf(a.out, "Started proxy on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
 		return err
 	}
 	if active.Route == domain.RouteDirect {
@@ -531,6 +546,9 @@ func (a *App) stop() error {
 }
 
 func (a *App) reload() error {
+	if err := a.runtimeCredentials(application.RuntimeModeNormal, "", 0); err != nil {
+		return err
+	}
 	if a.control == nil {
 		return errors.New("background runtime control is not configured")
 	}
@@ -538,8 +556,8 @@ func (a *App) reload() error {
 	if err != nil {
 		return err
 	}
-	if active.Route == domain.RouteRules {
-		_, err := fmt.Fprintf(a.out, "Reloaded rules on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
+	if active.Profile != "" && active.Route == domain.RouteProxy {
+		_, err := fmt.Fprintf(a.out, "Reloaded proxy on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
 		return err
 	}
 	if active.Route == domain.RouteDirect {
@@ -567,6 +585,20 @@ func (a *App) logs() error {
 }
 
 func (a *App) config(args []string) error {
+	if len(args) == 1 && args[0] == "validate" {
+		if _, err := a.service.Settings(); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(a.out, "Configuration is valid.")
+		return err
+	}
+	if len(args) == 1 && args[0] == "migrate" {
+		if err := a.service.MigrateRouting(); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(a.out, "Routing profiles are ready. Run luch reload to apply configuration changes.")
+		return err
+	}
 	if len(args) == 1 && args[0] == "show" {
 		settings, err := a.service.Settings()
 		if err != nil {
@@ -586,7 +618,7 @@ func (a *App) config(args []string) error {
 		_, err = fmt.Fprintf(a.out, "Set proxy port to %d. Run luch reload if Luch is running.\n", port)
 		return err
 	}
-	return usage("usage: luch config show | luch config set port NUMBER")
+	return usage("usage: luch config show|validate|migrate | luch config set port NUMBER")
 }
 
 func (a *App) check(args []string) error {
@@ -596,6 +628,50 @@ func (a *App) check(args []string) error {
 	)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(args) > 2 {
+		return usage("usage: luch check [SOURCE [NUMBER]]")
+	}
+	source, number := "", 0
+	if len(args) > 0 {
+		source = args[0]
+	}
+	if len(args) > 1 {
+		number, err = positiveNumber(args[1])
+		if err != nil {
+			return err
+		}
+	}
+	started, promptBefore := time.Now(), a.promptTime
+	inputCtx, inputCancel := context.WithTimeout(ctx, application.CheckWorkBudget)
+	if a.control != nil {
+		var active *application.ActiveRuntime
+		var inspectErr error
+		if control, ok := a.control.(interface {
+			ActiveContext(context.Context) (*application.ActiveRuntime, error)
+		}); ok {
+			active, inspectErr = control.ActiveContext(inputCtx)
+		} else {
+			active, inspectErr = a.control.Active()
+		}
+		if inspectErr != nil {
+			inputCancel()
+			return inspectErr
+		}
+		if active != nil && active.Mode == application.RuntimeModeTUN {
+			inputCancel()
+			return errors.New("luch check is unavailable while TUN mode is active; stop Luch and retry")
+		}
+	}
+	endpoints, inputErr := a.service.InputEndpointsContext(inputCtx, source, number)
+	inputCancel()
+	if inputErr != nil {
+		return inputErr
+	}
+	if err := a.acquireSSH(ctx, endpoints, nil, started.Add(application.CheckWorkBudget)); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithDeadline(ctx, started.Add(application.CheckWorkBudget+a.promptTime-promptBefore))
+	defer cancel()
 	switch len(args) {
 	case 0:
 		summary, err = a.service.CheckSelected(ctx, a.control)
@@ -774,7 +850,10 @@ func (a *App) help() error {
 	_, err := fmt.Fprint(a.out, `luch — a small Xray proxy manager
 
 Available commands:
-  luch add NAME             add a VLESS link to manual
+  luch add [--type auto|vless|ssh] NAME
+                            add a standalone server to manual
+                            auto (default): parse the share link from stdin
+                            ssh: terminal form or JSON stdin (docs/SSH.md)
   luch list                 list sources and endpoint counts
   luch list SOURCE          list endpoints from one source
   luch use SOURCE NUMBER    select an endpoint
@@ -783,14 +862,17 @@ Available commands:
   luch start --tun          start explicit TUN mode in the background
   luch stop                 stop the running Luch manager
   luch reload               apply selected server and runtime settings
-  luch route [direct|proxy|rules]  show or switch the saved routing mode
-                              edit rules in the optional config.json
+  luch route [direct|proxy]  show or switch the global mode
+  luch route profile [NAME] list or select a routing profile
+                            proxy mode applies the selected profile
   luch logs                 show bounded lifecycle diagnostics
   luch check                test the selected server through Xray and HTTPS
   luch check SOURCE         test every server in a source
   luch check SOURCE NUMBER  test one server without selecting it
   luch run                  run Xray in the foreground
   luch config show          show effective runtime configuration
+  luch config validate      validate config.json without changing it
+  luch config migrate       back up and migrate routing to named profiles
   luch config set port N    set the local proxy port
   luch remove NAME          remove a manual endpoint
   luch sub add NAME         add a named subscription

@@ -258,7 +258,7 @@ func (s *Service) collectChecks(ctx context.Context, candidates []probeCandidate
 	requests := make([]ProbeRequest, len(candidates))
 	for index, candidate := range candidates {
 		results[index] = ProbeResult{Source: candidate.source, Number: candidate.number, Name: candidate.endpoint.Name}
-		requests[index] = ProbeRequest{Endpoint: candidate.endpoint, XrayPath: settings.XrayPath, TargetURL: settings.CheckURL}
+		requests[index] = ProbeRequest{Endpoint: s.withSSHSecret(candidate.endpoint), XrayPath: settings.XrayPath, TargetURL: settings.CheckURL}
 	}
 	batch, err := s.prober.PrepareCheck(ctx, requests)
 	if err == nil && batch == nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"luch/internal/domain"
@@ -45,7 +46,7 @@ func (s *Service) targetWithSettings(ctx context.Context, settings Settings) (Ru
 	target := RuntimeTarget{Settings: settings}
 	if source, endpoint, ok := catalog.SelectedEndpoint(); ok {
 		target.Selection = Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID}
-		target.Endpoint = endpoint
+		target.Endpoint = s.withSSHSecret(endpoint)
 	} else if settings.NeedsProxy() {
 		return RuntimeTarget{}, errors.New("no endpoint selected; run luch list SOURCE and luch use SOURCE NUMBER")
 	}
@@ -53,12 +54,27 @@ func (s *Service) targetWithSettings(ctx context.Context, settings Settings) (Ru
 }
 
 func (s Settings) NeedsProxy() bool {
-	return s.Route.Effective() == domain.RouteProxy || s.Route == domain.RouteRules && s.Policy.UsesAction(domain.RouteProxy)
+	if s.PolicyEnabled() {
+		return s.Policy.UsesAction(domain.RouteProxy)
+	}
+	return s.GlobalMode() == domain.RouteProxy
+}
+
+// GlobalMode hides the version-2 compatibility spelling at the user boundary.
+func (s Settings) GlobalMode() domain.RouteMode {
+	if s.Route == domain.RouteRules {
+		return domain.RouteProxy
+	}
+	return s.Route.Effective()
+}
+
+func (s Settings) PolicyEnabled() bool {
+	return s.Route == domain.RouteRules || s.GlobalMode() == domain.RouteProxy && s.Profile != "" && s.Policy != nil
 }
 
 func (s Settings) MatchesActiveRoute(active *ActiveRuntime) bool {
-	return active != nil && !active.LegacyRouting && s.Route.Effective() == active.Route.Effective() &&
-		(s.Route != domain.RouteRules || s.Policy.Fingerprint() == active.PolicyFingerprint)
+	return active != nil && !active.LegacyRouting && s.GlobalMode() == active.Route.Effective() &&
+		s.Profile == active.Profile && (!s.PolicyEnabled() || s.Policy.Fingerprint() == active.PolicyFingerprint)
 }
 
 // Fingerprint is a private consistency token, never a credential or auth token.
@@ -71,21 +87,24 @@ func (t RuntimeTarget) Fingerprint() string {
 
 func (t RuntimeTarget) EqualEffective(other RuntimeTarget) bool {
 	if t.Settings.Port != other.Settings.Port || t.Settings.XrayPath != other.Settings.XrayPath ||
-		t.Settings.Route.Effective() != other.Settings.Route.Effective() {
+		t.Settings.GlobalMode() != other.Settings.GlobalMode() {
 		return false
 	}
-	if t.Settings.Route == domain.RouteRules && t.Settings.Policy.Fingerprint() != other.Settings.Policy.Fingerprint() {
+	if t.Settings.PolicyEnabled() != other.Settings.PolicyEnabled() || t.Settings.PolicyEnabled() && t.Settings.Policy.SemanticFingerprint() != other.Settings.Policy.SemanticFingerprint() {
 		return false
 	}
 	if !t.Settings.NeedsProxy() {
 		return true
 	}
 	return t.Selection.Source == other.Selection.Source && t.Selection.EndpointID == other.Selection.EndpointID &&
-		t.Endpoint.Link == other.Endpoint.Link
+		t.Endpoint.Link == other.Endpoint.Link && reflect.DeepEqual(t.Endpoint.SSH, other.Endpoint.SSH)
 }
 
 func (t RuntimeTarget) ValidateTUN() error {
-	if t.Settings.Route.Effective() != domain.RouteProxy {
+	if t.Endpoint.Protocol == domain.ProtocolSSH {
+		return errors.New("TUN is not supported with SSH; use luch start without --tun")
+	}
+	if t.Settings.GlobalMode() != domain.RouteProxy || t.Settings.PolicyEnabled() && (len(t.Settings.Policy.Rules) != 0 || t.Settings.Policy.Default != domain.RouteProxy) {
 		return errors.New("TUN requires proxy routing; stop TUN before changing route, then use luch route proxy before starting TUN")
 	}
 	return nil
@@ -108,6 +127,12 @@ func (s *Service) SetRoute(mode domain.RouteMode, control RouteControl) (result 
 	if !mode.Valid() {
 		return result, errors.New("route must be direct, proxy or rules")
 	}
+	return s.changeRouting(control, func(validate func(Settings) error) (Settings, error) {
+		return s.settings.UpdateRouting(mode, validate)
+	})
+}
+
+func (s *Service) changeRouting(control RouteControl, update func(func(Settings) error) (Settings, error)) (result RouteResult, err error) {
 	if control == nil {
 		return result, errors.New("route runtime control is not configured")
 	}
@@ -136,7 +161,7 @@ func (s *Service) SetRoute(mode domain.RouteMode, control RouteControl) (result 
 	if s.settings == nil {
 		return result, errors.New("runtime settings are not configured")
 	}
-	_, err = s.settings.UpdateRouting(mode, func(settings Settings) error {
+	_, err = update(func(settings Settings) error {
 		var err error
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -153,7 +178,7 @@ func (s *Service) SetRoute(mode domain.RouteMode, control RouteControl) (result 
 	applied, err := control.ApplyRoute(candidate.Fingerprint())
 	result.Active = applied
 	if err != nil {
-		return result, fmt.Errorf("route saved but apply failed; retry luch route %s or luch reload: %w", mode, err)
+		return result, fmt.Errorf("routing saved but apply failed; retry luch reload: %w", err)
 	}
 	if applied == nil {
 		return result, errors.New("route saved but manager returned no active runtime")

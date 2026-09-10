@@ -15,9 +15,11 @@ import (
 
 // NewTerminal binds an application service to terminal-aware secret input.
 func NewTerminal(service *application.Service, in *os.File, out, errOut io.Writer, version string) *App {
-	return New(service, in, out, errOut, version, func(prompt string) (string, error) {
+	app := New(service, in, out, errOut, version, func(prompt string) (string, error) {
 		return readSecret(in, errOut, prompt)
 	})
+	app.terminalFile = in
+	return app
 }
 
 func NewControlledTerminal(
@@ -27,9 +29,11 @@ func NewControlledTerminal(
 	out, errOut io.Writer,
 	version string,
 ) *App {
-	return NewControlled(service, control, in, out, errOut, version, func(prompt string) (string, error) {
+	app := NewControlled(service, control, in, out, errOut, version, func(prompt string) (string, error) {
 		return readSecret(in, errOut, prompt)
 	})
+	app.terminalFile = in
+	return app
 }
 
 func readSecret(file *os.File, promptOut io.Writer, prompt string) (string, error) {

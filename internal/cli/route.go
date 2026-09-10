@@ -9,36 +9,42 @@ import (
 )
 
 func (a *App) printRouteSummary(settings application.Settings, active *application.ActiveRuntime) error {
-	configured := settings.Route.Effective()
-	current, pending := "stopped", "saved for next start"
+	configured := settings.GlobalMode()
+	current := "stopped"
 	if active != nil {
+		current = string(active.Route.Effective())
 		if active.LegacyRouting {
-			current, pending = "unsupported (older manager)", "upgrade required"
-		} else {
-			current, pending = string(active.Route.Effective()), "applied"
-			if !settings.MatchesActiveRoute(active) {
-				pending = "pending apply"
-			}
+			current = "unsupported (older manager)"
 		}
 	}
-	_, err := fmt.Fprintf(a.out, "Configured route: %s\nActive route: %s\nRouting: %s\n", configured, current, pending)
-	if err != nil {
+	if _, err := fmt.Fprintf(a.out, "Configured mode: %s\nActive mode: %s\nRouting profile: %s\n", configured, current, settings.Profile); err != nil {
 		return err
 	}
-	if settings.Policy != nil {
-		if _, err := fmt.Fprintf(a.out, "Saved rules: %d (default: %s)\n", len(settings.Policy.Rules), settings.Policy.Default); err != nil {
+	if active == nil {
+		return nil
+	}
+	if active.LegacyRouting {
+		_, err := fmt.Fprintln(a.out, "Routing: upgrade required")
+		return err
+	}
+	if active.Route == domain.RouteProxy && active.Profile != "" {
+		if _, err := fmt.Fprintf(a.out, "Active profile: %s (%d rules, default: %s)\n", active.Profile, active.RuleCount, active.DefaultRoute); err != nil {
 			return err
 		}
 	}
-	if active != nil && active.Route == domain.RouteRules && !active.LegacyRouting {
-		_, err = fmt.Fprintf(a.out, "Active rules: %d (default: %s)\nMatching: supplied hostname/IP; no extra DNS for IP rules.\n", active.RuleCount, active.DefaultRoute)
+	if !settings.MatchesActiveRoute(active) {
+		_, err := fmt.Fprintln(a.out, "Routing: pending apply")
+		return err
 	}
-	return err
+	return nil
 }
 
 func (a *App) route(args []string) error {
+	if len(args) > 0 && args[0] == "profile" {
+		return a.routeProfile(args[1:])
+	}
 	if len(args) > 1 || len(args) == 1 && !domain.RouteMode(args[0]).Valid() {
-		return usage("usage: luch route [direct|proxy|rules]")
+		return usage("usage: luch route [direct|proxy] | luch route profile [NAME]")
 	}
 	if len(args) == 0 {
 		settings, err := a.service.Settings()
@@ -50,7 +56,7 @@ func (a *App) route(args []string) error {
 		}
 		active, err := a.control.Active()
 		if err != nil {
-			_, writeErr := fmt.Fprintf(a.out, "Configured route: %s\nActive route: unknown\n", settings.Route.Effective())
+			_, writeErr := fmt.Fprintf(a.out, "Configured mode: %s\nActive mode: unknown\n", settings.Route.Effective())
 			return errors.Join(err, writeErr)
 		}
 		return a.printRouteSummary(settings, active)
@@ -60,6 +66,9 @@ func (a *App) route(args []string) error {
 		return errors.New("route runtime control is not configured")
 	}
 	mode := domain.RouteMode(args[0])
+	if err := a.routingCredentials(mode, ""); err != nil {
+		return err
+	}
 	result, applyErr := a.service.SetRoute(mode, control)
 	if !result.Saved {
 		return applyErr
@@ -72,7 +81,7 @@ func (a *App) route(args []string) error {
 			if result.Active != nil {
 				return errors.Join(applyErr, a.printRouteSummary(settings, result.Active))
 			}
-			if _, err := fmt.Fprintf(a.out, "Configured route: %s\n", settings.Route); err != nil {
+			if _, err := fmt.Fprintf(a.out, "Configured mode: %s\n", settings.Route); err != nil {
 				return errors.Join(applyErr, err)
 			}
 		}
@@ -80,7 +89,7 @@ func (a *App) route(args []string) error {
 		if result.Active != nil {
 			current = string(result.Active.Route.Effective())
 		}
-		_, err := fmt.Fprintf(a.out, "Active route: %s\n", current)
+		_, err := fmt.Fprintf(a.out, "Active mode: %s\n", current)
 		return errors.Join(applyErr, err)
 	}
 	if !result.Running {

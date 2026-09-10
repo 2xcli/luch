@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -147,8 +148,8 @@ func RenderTUN(endpoint domain.Endpoint, localPort int, options TUNRenderOptions
 	return render(endpoint, localPort, &options)
 }
 
-func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions) ([]byte, error) {
-	result, err := renderDocument(endpoint, localPort, tunOptions)
+func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions, bridge ...string) ([]byte, error) {
+	result, err := renderDocument(endpoint, localPort, tunOptions, bridge...)
 	if err != nil {
 		return nil, err
 	}
@@ -159,9 +160,24 @@ func render(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOption
 	return append(data, '\n'), nil
 }
 
-func renderDocument(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions) (document, error) {
+func renderDocument(endpoint domain.Endpoint, localPort int, tunOptions *TUNRenderOptions, bridge ...string) (document, error) {
 	if localPort < 1 || localPort > 65535 {
 		return document{}, errors.New("local proxy port must be between 1 and 65535")
+	}
+	if endpoint.Protocol == domain.ProtocolSSH {
+		if tunOptions != nil {
+			return document{}, errors.New("TUN is not supported with SSH")
+		}
+		if endpoint.SSH == nil || len(bridge) != 1 {
+			return document{}, errors.New("SSH requires a managed TCP bridge")
+		}
+		host, port, err := net.SplitHostPort(bridge[0])
+		number, portErr := strconv.Atoi(port)
+		if err != nil || host != loopbackAddress || portErr != nil || number < 1 || number > 65535 {
+			return document{}, errors.New("invalid SSH loopback bridge")
+		}
+		return document{Log: logConfig{LogLevel: "warning"}, Inbounds: []inbound{{Tag: "local", Listen: loopbackAddress, Port: localPort, Protocol: "socks", Settings: socksInboundSettings{Auth: "noauth", UDP: false, IP: loopbackAddress}}},
+			Outbounds: []outbound{{Tag: "proxy", Protocol: "socks", Settings: socksOutboundSettings{Servers: []socksServer{{Address: host, Port: number}}}}}}, nil
 	}
 	if endpoint.Protocol != domain.ProtocolVLESS {
 		return document{}, fmt.Errorf("protocol %q cannot be rendered yet", endpoint.Protocol)
@@ -219,6 +235,14 @@ func renderDocument(endpoint domain.Endpoint, localPort int, tunOptions *TUNRend
 		}},
 	}
 	return result, nil
+}
+
+type socksServer struct {
+	Address string `json:"address"`
+	Port    int    `json:"port"`
+}
+type socksOutboundSettings struct {
+	Servers []socksServer `json:"servers"`
 }
 
 func renderTUNServerResolution(

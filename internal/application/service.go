@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"luch/internal/domain"
 )
@@ -84,12 +85,14 @@ type Settings struct {
 	CheckURL string
 	Route    domain.RouteMode
 	Policy   *domain.RoutingPolicy
+	Profile  string
 }
 
 type RuntimeTarget struct {
-	Selection Selection
-	Endpoint  domain.Endpoint
-	Settings  Settings
+	ProxyBridge string `json:"-"`
+	Selection   Selection
+	Endpoint    domain.Endpoint
+	Settings    Settings
 }
 
 type Status struct {
@@ -98,6 +101,7 @@ type Status struct {
 	Selected     *Selection
 	Route        domain.RouteMode
 	Policy       *domain.RoutingPolicy
+	Profile      string
 }
 
 type SubscriptionResult struct {
@@ -107,6 +111,8 @@ type SubscriptionResult struct {
 }
 
 type Service struct {
+	secretMu      sync.Mutex
+	secrets       map[string]domain.SSHSecret
 	store         CatalogStore
 	parser        EndpointParser
 	subscriptions SubscriptionLoader
@@ -200,6 +206,10 @@ func (s *Service) Use(sourceName string, number int) (Selection, error) {
 // UseAndApply stores the desired stable selection first. A stopped runtime is
 // never started; an active manager receives an expected-ID guarded apply.
 func (s *Service) UseAndApply(sourceName string, number int, control RuntimeControl) (UseResult, error) {
+	return s.UseAndPrepare(sourceName, number, control, nil)
+}
+
+func (s *Service) UseAndPrepare(sourceName string, number int, control RuntimeControl, prepare func(RuntimeMode) error) (UseResult, error) {
 	selected, err := s.Use(sourceName, number)
 	if err != nil {
 		return UseResult{}, err
@@ -220,6 +230,12 @@ func (s *Service) UseAndApply(sourceName string, number int, control RuntimeCont
 	if active.LegacyRouting {
 		result.Active = active
 		return result, errors.New("selection saved; running Luch uses an older control protocol; explicitly stop it and start the new binary before applying")
+	}
+	if prepare != nil {
+		if err := prepare(active.Mode); err != nil {
+			result.Active = active
+			return result, err
+		}
 	}
 	applied, err := control.ApplySelection(selected.EndpointID)
 	result.Active = applied
@@ -242,7 +258,7 @@ func (s *Service) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	result := Status{ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath, Route: settings.Route.Effective(), Policy: settings.Policy}
+	result := Status{ProxyAddress: address(settings.Port), XrayPath: settings.XrayPath, Route: settings.GlobalMode(), Policy: settings.Policy, Profile: settings.Profile}
 	if source, endpoint, ok := catalog.SelectedEndpoint(); ok {
 		selected := Selection{Source: source.Name, Name: endpoint.Name, EndpointID: endpoint.ID}
 		result.Selected = &selected

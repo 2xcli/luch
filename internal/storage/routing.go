@@ -9,18 +9,20 @@ import (
 func (r *RoutingConfig) Validate() error {
 	switch r.Version {
 	case 1:
-		if !r.Mode.ActionValid() || r.RoutingPolicy != nil {
+		if !r.Mode.ActionValid() || r.RoutingPolicy != nil || r.Profile != "" || r.Profiles != nil {
 			return errors.New("config routing version 1 requires mode direct or proxy without rules/default")
 		}
 	case 2:
-		if !r.Mode.Valid() || r.RoutingPolicy == nil {
+		if !r.Mode.Valid() || r.RoutingPolicy == nil || r.Profile != "" || r.Profiles != nil {
 			return errors.New("config routing version 2 requires mode, default and rules")
 		}
 		if _, err := r.RoutingPolicy.Normalize(); err != nil {
 			return err
 		}
+	case 3:
+		return r.validateProfiles()
 	default:
-		return errors.New("config routing requires version 1 or 2")
+		return errors.New("config routing requires version 1, 2 or 3")
 	}
 	return nil
 }

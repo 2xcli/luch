@@ -39,11 +39,12 @@ type sourceDTO struct {
 }
 
 type endpointDTO struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Protocol string `json:"protocol"`
-	Address  string `json:"address"`
-	Link     string `json:"link"`
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Protocol string            `json:"protocol"`
+	Address  string            `json:"address"`
+	Link     string            `json:"link"`
+	SSH      *domain.SSHConfig `json:"ssh,omitempty"`
 }
 
 func NewStore(paths Paths) *Store {
@@ -249,8 +250,11 @@ func toDTO(catalog domain.Catalog) stateDTO {
 			Endpoints: make([]endpointDTO, 0, len(source.Endpoints)),
 		}
 		for _, endpoint := range source.Endpoints {
+			if endpoint.Protocol == domain.ProtocolSSH {
+				dto.Version = 2
+			}
 			sourceValue.Endpoints = append(sourceValue.Endpoints, endpointDTO{
-				ID: endpoint.ID, Name: endpoint.Name, Protocol: string(endpoint.Protocol), Address: endpoint.Address, Link: endpoint.Link,
+				ID: endpoint.ID, Name: endpoint.Name, Protocol: string(endpoint.Protocol), Address: endpoint.Address, Link: endpoint.Link, SSH: endpoint.SSH,
 			})
 		}
 		dto.Sources = append(dto.Sources, sourceValue)
@@ -263,7 +267,16 @@ func toDTO(catalog domain.Catalog) stateDTO {
 // unchanged; newer or unknown historical versions fail without rewriting it.
 func migrateState(dto stateDTO) (stateDTO, error) {
 	switch dto.Version {
-	case currentStateVersion:
+	case currentStateVersion, 2:
+		if dto.Version == 1 {
+			for _, s := range dto.Sources {
+				for _, e := range s.Endpoints {
+					if e.SSH != nil || e.Protocol == string(domain.ProtocolSSH) {
+						return stateDTO{}, errors.New("SSH endpoints require state version 2")
+					}
+				}
+			}
+		}
 		return dto, nil
 	default:
 		return stateDTO{}, fmt.Errorf("unsupported state version %d", dto.Version)
@@ -282,7 +295,7 @@ func fromDTO(dto stateDTO) domain.Catalog {
 		}
 		for _, endpoint := range source.Endpoints {
 			sourceValue.Endpoints = append(sourceValue.Endpoints, domain.Endpoint{
-				ID: endpoint.ID, Name: endpoint.Name, Protocol: domain.Protocol(endpoint.Protocol), Address: endpoint.Address, Link: endpoint.Link,
+				ID: endpoint.ID, Name: endpoint.Name, Protocol: domain.Protocol(endpoint.Protocol), Address: endpoint.Address, Link: endpoint.Link, SSH: endpoint.SSH,
 			})
 		}
 		catalog.Sources = append(catalog.Sources, sourceValue)

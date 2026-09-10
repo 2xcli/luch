@@ -16,6 +16,7 @@ var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 type Protocol string
 
 const ProtocolVLESS Protocol = "vless"
+const ProtocolSSH Protocol = "ssh"
 
 type SourceKind string
 
@@ -30,6 +31,7 @@ type Endpoint struct {
 	Protocol Protocol
 	Address  string
 	Link     string
+	SSH      *SSHConfig
 }
 
 type Source struct {
@@ -322,6 +324,22 @@ func validateEndpoint(endpoint Endpoint) error {
 	}
 	if endpoint.Address == "" {
 		return errors.New("endpoint address is empty")
+	}
+	if endpoint.Protocol == ProtocolSSH {
+		if endpoint.SSH == nil || endpoint.Link != "" {
+			return errors.New("invalid SSH endpoint")
+		}
+		config, err := endpoint.SSH.Normalize()
+		if err != nil {
+			return err
+		}
+		if endpoint.Address != config.Address() {
+			return errors.New("SSH endpoint address differs from connection data")
+		}
+		return nil
+	}
+	if endpoint.SSH != nil {
+		return errors.New("SSH data on a non-SSH endpoint")
 	}
 	if endpoint.Link == "" {
 		return errors.New("endpoint share link is empty")

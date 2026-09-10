@@ -367,7 +367,7 @@ func TestStandaloneWorkflowDoesNotPrintSecret(t *testing.T) {
 	if err := app.Run([]string{"list"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "manual") || !strings.Contains(out.String(), "links") {
+	if !strings.Contains(out.String(), "manual") || strings.Contains(out.String(), "links") {
 		t.Fatalf("source summary = %q", out.String())
 	}
 

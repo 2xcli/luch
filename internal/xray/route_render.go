@@ -34,9 +34,13 @@ func RenderTarget(target application.RuntimeTarget) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch target.Settings.Route.Effective() {
+	mode := target.Settings.GlobalMode()
+	if target.Settings.PolicyEnabled() {
+		mode = domain.RouteRules
+	}
+	switch mode {
 	case domain.RouteProxy:
-		return Render(target.Endpoint, target.Settings.Port)
+		return render(target.Endpoint, target.Settings.Port, nil, target.ProxyBridge)
 	case domain.RouteDirect, domain.RouteRules:
 		if target.Settings.Port < 1 || target.Settings.Port > 65535 {
 			return nil, errors.New("local proxy port must be between 1 and 65535")
@@ -48,13 +52,15 @@ func RenderTarget(target application.RuntimeTarget) ([]byte, error) {
 			Outbounds: []outbound{{Tag: "direct", Protocol: "freedom", Settings: freedomSettings{}}},
 		}
 		var rendered any = result
-		if target.Settings.Route == domain.RouteRules {
+		if mode == domain.RouteRules {
 			if policy == nil {
 				return nil, errors.New("rules routing requires a complete policy")
 			}
 			result.Outbounds = nil
+			udp := !(policy.UsesAction(domain.RouteDirect) && policy.UsesAction(domain.RouteProxy)) && !(policy.UsesAction(domain.RouteProxy) && target.Endpoint.Protocol == domain.ProtocolSSH)
+			result.Inbounds[0].Settings = socksInboundSettings{Auth: "noauth", UDP: udp, IP: loopbackAddress}
 			if policy.UsesAction(domain.RouteProxy) {
-				proxy, err := renderDocument(target.Endpoint, target.Settings.Port, nil)
+				proxy, err := renderDocument(target.Endpoint, target.Settings.Port, nil, target.ProxyBridge)
 				if err != nil {
 					return nil, err
 				}

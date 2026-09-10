@@ -32,6 +32,8 @@ type RoutingConfig struct {
 	Version int              `json:"version"`
 	Mode    domain.RouteMode `json:"mode"`
 	*domain.RoutingPolicy
+	Profile  string                           `json:"profile,omitempty"`
+	Profiles map[string]*domain.RoutingPolicy `json:"profiles,omitempty"`
 }
 
 type ConfigStore struct {
@@ -111,7 +113,19 @@ func (c Config) settings() application.Settings {
 		mode = c.Routing.Mode
 		policy, _ = c.Routing.RoutingPolicy.Normalize() // Read/Validate established validity.
 	}
-	return application.Settings{Port: c.Port, XrayPath: c.XrayPath, CheckURL: c.CheckURL, Route: mode, Policy: policy}
+	profile := "default"
+	if c.Routing != nil && c.Routing.Version == 3 {
+		profile = c.Routing.Profile
+		policy, _ = c.Routing.Profiles[profile].Normalize()
+	} else if c.Routing != nil && c.Routing.Version == 2 && mode != domain.RouteProxy {
+		profile = "rules"
+		if mode == domain.RouteRules {
+			mode = domain.RouteProxy
+		}
+	} else {
+		policy = defaultRoutingPolicy()
+	}
+	return application.Settings{Port: c.Port, XrayPath: c.XrayPath, CheckURL: c.CheckURL, Route: mode, Policy: policy, Profile: profile}
 }
 
 func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(application.Settings) error) (application.Settings, error) {
@@ -124,7 +138,10 @@ func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(applica
 	if err != nil {
 		return application.Settings{}, err
 	}
-	previous := config.settings()
+	previousMode := domain.RouteProxy
+	if config.Routing != nil {
+		previousMode = config.Routing.Mode
+	}
 	if mode == domain.RouteRules && (config.Routing == nil || config.Routing.Version != 2) {
 		return application.Settings{}, errors.New("rules routing requires a complete version-2 policy in config.json")
 	}
@@ -141,7 +158,7 @@ func (s *ConfigStore) UpdateRouting(mode domain.RouteMode, validate func(applica
 	if mode == domain.RouteProxy && config.Routing.Version == 1 {
 		config.Routing = nil
 	}
-	if previous.Route != mode {
+	if previousMode != mode {
 		if err := s.save(config); err != nil {
 			return application.Settings{}, err
 		}

@@ -16,19 +16,21 @@ import (
 
 	"luch/internal/application"
 	"luch/internal/domain"
+	"luch/internal/sshproxy"
 )
 
 const (
-	controlProtocolVersion = 5
+	controlProtocolVersion = 6
 	maxControlMessage      = 4 << 10
 	controlReadTimeout     = statusOperationBudget + controlTransportSlack
 )
 
 type controlRequest struct {
-	Version            int    `json:"version"`
-	Command            string `json:"command"`
-	ExpectedEndpointID string `json:"expected_endpoint_id,omitempty"`
-	ExpectedTarget     string `json:"expected_target,omitempty"`
+	Credential         *sshCredential `json:"credential,omitempty"`
+	Version            int            `json:"version"`
+	Command            string         `json:"command"`
+	ExpectedEndpointID string         `json:"expected_endpoint_id,omitempty"`
+	ExpectedTarget     string         `json:"expected_target,omitempty"`
 }
 
 type controlResponse struct {
@@ -74,17 +76,21 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 	if err := connection.SetDeadline(deadline); err != nil {
 		return controlResponse{}, fmt.Errorf("set control deadline: %w", err)
 	}
-	if err := json.NewEncoder(connection).Encode(request); err != nil {
+	frame, err := json.Marshal(request)
+	if err != nil || len(frame)+1 > maxControlMessage {
+		return controlResponse{}, errors.New("control request exceeds 4 KiB")
+	}
+	if _, err := connection.Write(append(frame, '\n')); err != nil {
 		return controlResponse{}, fmt.Errorf("write control request: %w", err)
 	}
 	var response controlResponse
 	if err := decodeControl(connection, &response); err != nil {
 		return controlResponse{}, fmt.Errorf("read control response: %w", err)
 	}
-	if (response.Version == 3 || response.Version == 4) && request.Version == controlProtocolVersion && request.Command == "status" {
+	if (response.Version == 3 || response.Version == 4 || response.Version == 5) && request.Version == controlProtocolVersion && request.Command == "status" {
 		return c.callRequestContext(ctx, controlRequest{Version: response.Version, Command: "status"})
 	}
-	legacy := (response.Version == 3 || response.Version == 4) && request.Version == response.Version && (request.Command == "status" || request.Command == "stop")
+	legacy := (response.Version == 3 || response.Version == 4 || response.Version == 5) && request.Version == response.Version && (request.Command == "status" || request.Command == "stop")
 	if response.Version != controlProtocolVersion && !legacy {
 		return controlResponse{}, fmt.Errorf("unsupported control protocol version %d", response.Version)
 	}
@@ -93,7 +99,7 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 		if legacy {
 			response.Active.LegacyVersion = response.Version
 		}
-		if !legacy && (!response.Active.Route.Valid() || !response.Active.Mode.Valid()) {
+		if !legacy && (!response.Active.Route.ActionValid() || !response.Active.Mode.Valid()) {
 			return controlResponse{}, errors.New("unsupported active route mode")
 		}
 		if !legacy {
@@ -112,14 +118,31 @@ func (c client) callRequestContext(ctx context.Context, request controlRequest) 
 }
 
 func validateActivePolicy(active application.ActiveRuntime) error {
-	if active.Route != domain.RouteRules {
+	if active.CredentialEndpointID != "" {
+		id, err := hex.DecodeString(active.CredentialEndpointID)
+		if err != nil || len(id) != 16 || hex.EncodeToString(id) != active.CredentialEndpointID {
+			return errors.New("invalid credential availability summary")
+		}
+	}
+	switch active.SSHState {
+	case "", "idle", "connecting", "connected", "blocked", "stopped":
+	default:
+		return errors.New("invalid SSH state")
+	}
+	if active.SSHError != "" && (active.SSHState != "blocked" || active.SSHError != sshproxy.ErrHostKey.Error() && active.SSHError != sshproxy.ErrAuthentication.Error()) {
+		return errors.New("invalid SSH failure summary")
+	}
+	if active.Profile != "" && !domain.ValidName(active.Profile) {
+		return errors.New("invalid active routing profile")
+	}
+	if active.Route == domain.RouteDirect || active.PolicyFingerprint == "" && active.Route != domain.RouteRules {
 		if active.RuleCount != 0 || active.DefaultRoute != "" || active.PolicyFingerprint != "" {
 			return errors.New("unexpected active policy summary")
 		}
 		return nil
 	}
 	hash, err := hex.DecodeString(active.PolicyFingerprint)
-	if active.Mode != application.RuntimeModeNormal || active.RuleCount < 0 || active.RuleCount > domain.MaxRoutingRules ||
+	if active.Mode == application.RuntimeModeTUN && (active.RuleCount != 0 || active.DefaultRoute != domain.RouteProxy) || active.RuleCount < 0 || active.RuleCount > domain.MaxRoutingRules ||
 		!active.DefaultRoute.ActionValid() || err != nil || len(hash) != 32 || hex.EncodeToString(hash) != active.PolicyFingerprint {
 		return errors.New("invalid active policy summary")
 	}
@@ -149,6 +172,12 @@ func decodeControl(reader io.Reader, value any) error {
 }
 
 func validateControlRequest(request controlRequest) error {
+	if err := validateCredential(request.Credential); err != nil {
+		return err
+	}
+	if request.Credential != nil && request.Command != "reload" && request.Command != "apply" && request.Command != "route" {
+		return errors.New("unexpected SSH credentials for control command")
+	}
 	switch request.Command {
 	case "status", "reload", "stop":
 		if request.ExpectedEndpointID != "" || request.ExpectedTarget != "" {

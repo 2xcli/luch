@@ -159,20 +159,32 @@ func TestRealXrayPolicyPrecedenceDNSAndNoFallback(t *testing.T) {
 				beforeD, beforeP := directHits.Load(), proxyHits.Load()
 				policyHTTP(t, address, target, false, tc.want)
 				policyHTTP(t, address, target, true, tc.want)
-				if got := routeUDP(t, address, target); got != tc.want {
-					t.Fatalf("UDP got %q want %q", got, tc.want)
-				}
-				if tc.want == "direct" && (directHits.Load() != beforeD+3 || proxyHits.Load() != beforeP) || tc.want == "proxy" && (proxyHits.Load() != beforeP+3 || directHits.Load() != beforeD) {
+				if tc.want == "direct" && (directHits.Load() != beforeD+2 || proxyHits.Load() != beforeP) || tc.want == "proxy" && (proxyHits.Load() != beforeP+2 || directHits.Load() != beforeD) {
 					t.Fatal("unexpected receiver traffic")
 				}
 			})
 		}
 	})
-	t.Run("same-UDP-association-multiple-destinations", func(t *testing.T) {
+	t.Run("mixed-policy-rejects-UDP", func(t *testing.T) {
 		address := start(t, p, false)
-		got := routeUDPSequence(t, address, []string{"login.example.test:8080", "example.test:8080", "192.0.2.7:8080", "192.0.2.8:8080"})
-		if strings.Join(got, ",") != "proxy,direct,proxy,direct" {
-			t.Fatalf("shared UDP association routes: %v", got)
+		connection, err := net.DialTimeout("tcp", address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		connection.SetDeadline(time.Now().Add(time.Second))
+		connection.Write([]byte{5, 1, 0})
+		greeting := make([]byte, 2)
+		if _, err := io.ReadFull(connection, greeting); err != nil {
+			t.Fatal(err)
+		}
+		connection.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+		reply := make([]byte, 10)
+		if _, err := io.ReadFull(connection, reply); err != nil {
+			t.Fatal(err)
+		}
+		if reply[0] != 5 || reply[1] != 7 {
+			t.Fatalf("UDP must be rejected: %v", reply)
 		}
 	})
 
@@ -181,9 +193,6 @@ func TestRealXrayPolicyPrecedenceDNSAndNoFallback(t *testing.T) {
 		address := start(t, policy, false)
 		for _, host := range []string{"resolvable.test", "no-lookup.invalid"} {
 			policyHTTP(t, address, host+":8080", false, "proxy")
-			if got := routeUDP(t, address, host+":8080"); got != "proxy" {
-				t.Fatal(got)
-			}
 		}
 		policyHTTP(t, address, "127.0.0.1:8080", false, "direct")
 	})

@@ -21,7 +21,7 @@ type program struct {
 }
 
 func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+	if len(os.Args) == 1 || len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-h") {
 		app := cli.New(nil, os.Stdin, os.Stdout, os.Stderr, buildVersion(), nil)
 		if err := app.Run(os.Args[1:]); err != nil {
 			fmt.Fprintf(os.Stderr, "luch: %v\n", err)
@@ -41,6 +41,17 @@ func main() {
 			os.Exit(1)
 		}
 		defer ready.Close()
+		credentials := os.NewFile(uintptr(4), "luch-credentials")
+		if credentials == nil {
+			fmt.Fprintln(os.Stderr, "luch: missing private credential pipe")
+			os.Exit(1)
+		}
+		if err := program.control.ImportCredentials(credentials); err != nil {
+			credentials.Close()
+			fmt.Fprintf(os.Stderr, "luch: %v\n", err)
+			os.Exit(1)
+		}
+		credentials.Close()
 		if err := program.control.ServeBackground(ready, mode); err != nil {
 			fmt.Fprintf(os.Stderr, "luch: %v\n", err)
 			os.Exit(cli.ExitCode(err))
