@@ -43,15 +43,26 @@ func TestPolicyCLIActivationSummaryOverridesAndFailedApply(t *testing.T) {
 	if !strings.Contains(out.String(), "remains stopped") {
 		t.Fatal(out.String())
 	}
-	control.active = &application.ActiveRuntime{Route: domain.RouteProxy, Profile: "rules", Mode: application.RuntimeModeNormal, RuleCount: 1, DefaultRoute: domain.RouteDirect, PolicyFingerprint: policy.Fingerprint(), StartedAt: time.Now()}
+	control.active = &application.ActiveRuntime{Route: domain.RouteProxy, Profile: "rules", Mode: application.RuntimeModeNormal, RuleCount: 1, DefaultRoute: domain.RouteDirect, PolicyFingerprint: policy.Fingerprint(), Port: 10808, XrayPath: "xray", StartedAt: time.Now()}
 	for _, command := range []string{"route", "status"} {
 		out.Reset()
 		if err := a.Run([]string{command}); err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"Configured mode: proxy", "Active mode: proxy", "Routing profile: rules", "Active profile: rules (1 rules", "default: direct"} {
+		wants := []string{"Configured mode: proxy", "Active mode: proxy", "Routing profile: rules", "Active profile: rules (1 rules", "default: direct"}
+		if command == "status" {
+			wants = []string{"Route: proxy", "Profile: rules (1 rule, default: direct)"}
+		}
+		for _, want := range wants {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("missing %q: %s", want, out)
+			}
+		}
+		if command == "status" {
+			for _, unwanted := range []string{"Configured mode:", "Active mode:", "Routing profile:", "Active profile:", "Xray: xray"} {
+				if strings.Contains(out.String(), unwanted) {
+					t.Fatalf("redundant %q: %s", unwanted, out)
+				}
 			}
 		}
 		if strings.Contains(out.String(), "private") {

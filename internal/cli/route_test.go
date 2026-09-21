@@ -100,7 +100,7 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 	if err := a.Run([]string{"status"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Active server: none (direct)") || !strings.Contains(out.String(), "Selected server: [manual] one") {
+	if !strings.Contains(out.String(), "Server: none (direct route)") || !strings.Contains(out.String(), "Selected: [manual] one (not in use)") {
 		t.Fatal(out.String())
 	}
 	control.inspectErr = errors.New("control unavailable")

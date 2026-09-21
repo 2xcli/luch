@@ -608,10 +608,21 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 	}
 	control.active = &application.ActiveRuntime{
 		Source: "manual", Server: "home", EndpointID: status.Selected.EndpointID,
-		Port: 10808, XrayPath: "xray",
+		Port: 10808, XrayPath: "xray", Route: status.Route, Profile: status.Profile,
+		RuleCount: len(status.Policy.Rules), DefaultRoute: status.Policy.Default,
+		PolicyFingerprint: status.Policy.Fingerprint(),
 	}
 	control.startResult = *control.active
 	control.reloadResult = *control.active
+
+	out.Reset()
+	if err := app.Run([]string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus := "Luch: running\nRoute: proxy\nProfile: default (0 rules, default: proxy)\nServer: [manual] home\nListen: 127.0.0.1:10808\n"
+	if out.String() != wantStatus {
+		t.Fatalf("status output = %q; want %q", out.String(), wantStatus)
+	}
 
 	out.Reset()
 	if err := app.Run([]string{"config", "show"}); err != nil {
@@ -636,10 +647,14 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 	if err := app.Run([]string{"status"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Server: [manual] home") ||
-		!strings.Contains(out.String(), "Active proxy: 127.0.0.1:10808") ||
-		!strings.Contains(out.String(), "Configured proxy: 127.0.0.1:10900 (reload required)") ||
-		!strings.Contains(out.String(), "Xray: xray") {
+	if !strings.Contains(out.String(), "Route: proxy") ||
+		!strings.Contains(out.String(), "Profile: default (0 rules, default: proxy)") ||
+		!strings.Contains(out.String(), "Server: [manual] home") ||
+		!strings.Contains(out.String(), "Listen: 127.0.0.1:10808") ||
+		!strings.Contains(out.String(), "Pending listen: 127.0.0.1:10900 (reload required)") ||
+		strings.Contains(out.String(), "Configured mode:") ||
+		strings.Contains(out.String(), "Active mode:") ||
+		strings.Contains(out.String(), "Xray: xray") {
 		t.Fatalf("controlled status output = %q", out.String())
 	}
 
@@ -849,10 +864,10 @@ func TestControlledStatusShowsConfiguredSelectionAndXrayDifferences(t *testing.T
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
-		"Active server: [manual] old",
-		"Selected server: [manual] new (reload required)",
+		"Server: [manual] old",
+		"Pending server: [manual] new (reload required)",
 		"Active Xray: /old/xray",
-		"Configured Xray: xray (reload required)",
+		"Pending Xray: xray (reload required)",
 	} {
 		if !strings.Contains(out.String(), expected) {
 			t.Fatalf("status missing %q: %q", expected, out.String())

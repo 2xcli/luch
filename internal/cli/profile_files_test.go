@@ -114,7 +114,11 @@ func TestBrokenSelectedProfileStillShowsActiveStatusAndChecks(t *testing.T) {
 		if err := a.Run([]string{command}); err == nil {
 			t.Fatal("invalid selected profile reported success")
 		}
-		for _, want := range []string{"Routing error:", "Active mode: proxy", "Active profile: default"} {
+		wants := []string{"Routing error:", "Active mode: proxy", "Active profile: default"}
+		if command == "status" {
+			wants = []string{"Routing error:", "Route: proxy", "Profile: default (0 rules, default: proxy)"}
+		}
+		for _, want := range wants {
 			if !strings.Contains(out.String(), want) {
 				t.Fatal("missing runtime diagnostics", want, out)
 			}

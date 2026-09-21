@@ -298,30 +298,31 @@ func (a *App) status() (retErr error) {
 		selected = fmt.Sprintf("[%s] %s", configured.Selected.Source, configured.Selected.Name)
 	}
 	if a.control == nil {
-		_, err = fmt.Fprintf(a.out, "Proxy: %s\nXray: %s\nSelected: %s\n", configured.ProxyAddress, configured.XrayPath, selected)
+		if _, err = fmt.Fprintf(a.out, "Route: %s\n", configured.Route); err != nil {
+			return err
+		}
+		if configured.Route == domain.RouteProxy && configured.Profile != "" {
+			if _, err = fmt.Fprintf(a.out, "Profile: %s\n", configuredProfileSummary(application.Settings{Route: configured.Route, Policy: configured.Policy, Profile: configured.Profile})); err != nil {
+				return err
+			}
+		}
+		_, err = fmt.Fprintf(a.out, "Selected: %s\nListen: %s\n", selected, configured.ProxyAddress)
 		return err
 	}
 	active, err := a.control.Active()
 	if err != nil {
-		_, writeErr := fmt.Fprintf(a.out, "Configured mode: %s\nActive mode: unknown\n", configured.Route)
+		_, writeErr := fmt.Fprintf(a.out, "Luch: unknown\nConfigured route: %s\n", configured.Route)
 		return errors.Join(err, writeErr)
 	}
-	if err := a.printRouteSummary(application.Settings{Route: configured.Route, Policy: configured.Policy, Profile: configured.Profile}, active); err != nil {
-		return err
-	}
-	if active != nil && active.SSHState != "" {
-		if _, err := fmt.Fprintf(a.out, "SSH: %s\n", active.SSHState); err != nil {
+	settings := application.Settings{Route: configured.Route, Policy: configured.Policy, Profile: configured.Profile}
+	if active == nil {
+		if _, err = fmt.Fprintln(a.out, "Luch: stopped"); err != nil {
 			return err
 		}
-		if active.SSHError != "" {
-			if _, err := fmt.Fprintf(a.out, "SSH error: %s\n", active.SSHError); err != nil {
-				return err
-			}
+		if err := a.printStatusRouteSummary(settings, nil); err != nil {
+			return err
 		}
-	}
-	if active == nil {
-		if _, err = fmt.Fprintf(a.out, "Luch: stopped\nConfigured proxy: %s\nXray: %s\nSelected server: %s\n",
-			configured.ProxyAddress, configured.XrayPath, selected); err != nil {
+		if _, err = fmt.Fprintf(a.out, "Selected: %s\nListen: %s (on start)\n", selected, configured.ProxyAddress); err != nil {
 			return err
 		}
 		residue, err := a.control.StoppedTUNStatus()
@@ -330,47 +331,143 @@ func (a *App) status() (retErr error) {
 		}
 		return a.printStoppedTUNStatus(residue)
 	}
+	if _, err = fmt.Fprintln(a.out, "Luch: running"); err != nil {
+		return err
+	}
+	if active.Mode == application.RuntimeModeTUN {
+		if _, err = fmt.Fprintln(a.out, "Mode: TUN"); err != nil {
+			return err
+		}
+	}
+	if err := a.printStatusRouteSummary(settings, active); err != nil {
+		return err
+	}
 	if active.Mode == application.RuntimeModeTUN {
 		return a.tunStatus(configured, selected, active)
 	}
 	if active.Route == domain.RouteDirect || active.Route == domain.RouteProxy && active.EndpointID == "" {
-		_, err := fmt.Fprintf(a.out, "Luch: running\nActive server: none (direct)\nSelected server: %s\nActive proxy: 127.0.0.1:%d\nConfigured proxy: %s\nActive Xray: %s\nConfigured Xray: %s\n", selected, active.Port, configured.ProxyAddress, active.XrayPath, configured.XrayPath)
-		return err
+		reason := "direct route"
+		if active.Route == domain.RouteProxy {
+			reason = "profile has no proxy exit"
+		}
+		if _, err := fmt.Fprintf(a.out, "Server: none (%s)\nSelected: %s (not in use)\n", reason, selected); err != nil {
+			return err
+		}
+		if err := a.printListenerStatus(configured.ProxyAddress, active.Port); err != nil {
+			return err
+		}
+		if err := a.printXrayDifference(configured.XrayPath, active.XrayPath); err != nil {
+			return err
+		}
+		return a.printSSHStatus(active)
 	}
 	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
 	serverMatches := configured.Selected != nil &&
 		configured.Selected.Source == active.Source &&
 		configured.Selected.EndpointID == active.EndpointID
-	activeProxy := fmt.Sprintf("127.0.0.1:%d", active.Port)
-	proxyMatches := configured.ProxyAddress == activeProxy
-	xrayMatches := configured.XrayPath == active.XrayPath
-	if serverMatches && proxyMatches && xrayMatches {
-		_, err = fmt.Fprintf(a.out, "Luch: running\nServer: %s\nProxy: 127.0.0.1:%d\nXray: %s\n",
-			activeServer, active.Port, active.XrayPath)
-		return err
-	}
-	if _, err = fmt.Fprintln(a.out, "Luch: running"); err != nil {
-		return err
-	}
 	if serverMatches {
 		if _, err = fmt.Fprintf(a.out, "Server: %s\n", activeServer); err != nil {
 			return err
 		}
-	} else if _, err = fmt.Fprintf(a.out, "Active server: %s\nSelected server: %s (reload required)\n", activeServer, selected); err != nil {
+	} else if _, err = fmt.Fprintf(a.out, "Server: %s\nPending server: %s (reload required)\n", activeServer, selected); err != nil {
 		return err
 	}
-	if proxyMatches {
-		if _, err = fmt.Fprintf(a.out, "Proxy: %s\n", activeProxy); err != nil {
+	if err := a.printListenerStatus(configured.ProxyAddress, active.Port); err != nil {
+		return err
+	}
+	if err := a.printXrayDifference(configured.XrayPath, active.XrayPath); err != nil {
+		return err
+	}
+	return a.printSSHStatus(active)
+}
+
+func (a *App) printStatusRouteSummary(settings application.Settings, active *application.ActiveRuntime) error {
+	configured := settings.GlobalMode()
+	if active == nil {
+		if _, err := fmt.Fprintf(a.out, "Next route: %s\n", configured); err != nil {
 			return err
 		}
-	} else if _, err = fmt.Fprintf(a.out, "Active proxy: %s\nConfigured proxy: %s (reload required)\n", activeProxy, configured.ProxyAddress); err != nil {
+		if configured == domain.RouteProxy && settings.Profile != "" {
+			_, err := fmt.Fprintf(a.out, "Next profile: %s\n", configuredProfileSummary(settings))
+			return err
+		}
+		return nil
+	}
+	if active.LegacyRouting {
+		_, err := fmt.Fprintf(a.out, "Route: unknown (older manager)\nPending route: %s (upgrade required)\n", configured)
 		return err
 	}
-	if xrayMatches {
-		_, err = fmt.Fprintf(a.out, "Xray: %s\n", active.XrayPath)
-	} else {
-		_, err = fmt.Fprintf(a.out, "Active Xray: %s\nConfigured Xray: %s (reload required)\n", active.XrayPath, configured.XrayPath)
+	current := active.Route.Effective()
+	if _, err := fmt.Fprintf(a.out, "Route: %s\n", current); err != nil {
+		return err
 	}
+	if current == domain.RouteProxy && active.Profile != "" {
+		if _, err := fmt.Fprintf(a.out, "Profile: %s\n", profileSummary(active.Profile, active.RuleCount, active.DefaultRoute)); err != nil {
+			return err
+		}
+	}
+	if settings.MatchesActiveRoute(active) {
+		return nil
+	}
+	if configured != current {
+		if _, err := fmt.Fprintf(a.out, "Pending route: %s (reload required)\n", configured); err != nil {
+			return err
+		}
+	}
+	if configured == domain.RouteProxy && (configured != current || settings.Profile != active.Profile || settings.PolicyEnabled() && settings.Policy.Fingerprint() != active.PolicyFingerprint) {
+		_, err := fmt.Fprintf(a.out, "Pending profile: %s (reload required)\n", configuredProfileSummary(settings))
+		return err
+	}
+	return nil
+}
+
+func configuredProfileSummary(settings application.Settings) string {
+	if settings.Policy == nil {
+		return settings.Profile
+	}
+	return profileSummary(settings.Profile, len(settings.Policy.Rules), settings.Policy.Default)
+}
+
+func profileSummary(name string, ruleCount int, defaultRoute domain.RouteMode) string {
+	if !defaultRoute.ActionValid() {
+		return name
+	}
+	ruleLabel := "rules"
+	if ruleCount == 1 {
+		ruleLabel = "rule"
+	}
+	return fmt.Sprintf("%s (%d %s, default: %s)", name, ruleCount, ruleLabel, defaultRoute)
+}
+
+func (a *App) printListenerStatus(configured string, activePort int) error {
+	active := fmt.Sprintf("127.0.0.1:%d", activePort)
+	if configured == active {
+		_, err := fmt.Fprintf(a.out, "Listen: %s\n", active)
+		return err
+	}
+	_, err := fmt.Fprintf(a.out, "Listen: %s\nPending listen: %s (reload required)\n", active, configured)
+	return err
+}
+
+func (a *App) printXrayDifference(configured, active string) error {
+	if configured == active {
+		return nil
+	}
+	_, err := fmt.Fprintf(a.out, "Active Xray: %s\nPending Xray: %s (reload required)\n", active, configured)
+	return err
+}
+
+func (a *App) printSSHStatus(active *application.ActiveRuntime) error {
+	if active.SSHState == "" {
+		return nil
+	}
+	if _, err := fmt.Fprintf(a.out, "SSH: %s\n", active.SSHState); err != nil {
+		return err
+	}
+	if active.SSHError == "" {
+		return nil
+	}
+	_, err := fmt.Fprintf(a.out, "SSH error: %s\n", active.SSHError)
 	return err
 }
 
@@ -492,7 +589,7 @@ func (a *App) tunStatus(configured application.Status, selected string, active *
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(a.out, "Luch: running\nMode: TUN\nHealth: %s\n", active.Health); err != nil {
+	if _, err := fmt.Fprintf(a.out, "Health: %s\n", active.Health); err != nil {
 		return err
 	}
 	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
@@ -503,22 +600,13 @@ func (a *App) tunStatus(configured application.Status, selected string, active *
 		if _, err := fmt.Fprintf(a.out, "Server: %s\n", activeServer); err != nil {
 			return err
 		}
-	} else if _, err := fmt.Fprintf(a.out, "Active server: %s\nSelected server: %s (reload required)\n", activeServer, selected); err != nil {
+	} else if _, err := fmt.Fprintf(a.out, "Server: %s\nPending server: %s (reload required)\n", activeServer, selected); err != nil {
 		return err
 	}
-	activeProxy := fmt.Sprintf("127.0.0.1:%d", active.Port)
-	if configured.ProxyAddress == activeProxy {
-		if _, err := fmt.Fprintf(a.out, "Local proxy: %s\n", activeProxy); err != nil {
-			return err
-		}
-	} else if _, err := fmt.Fprintf(a.out, "Active local proxy: %s\nConfigured local proxy: %s (reload required)\n", activeProxy, configured.ProxyAddress); err != nil {
+	if err := a.printListenerStatus(configured.ProxyAddress, active.Port); err != nil {
 		return err
 	}
-	if configured.XrayPath == active.XrayPath {
-		if _, err := fmt.Fprintf(a.out, "Xray: %s\n", active.XrayPath); err != nil {
-			return err
-		}
-	} else if _, err := fmt.Fprintf(a.out, "Active Xray: %s\nConfigured Xray: %s (reload required)\n", active.XrayPath, configured.XrayPath); err != nil {
+	if err := a.printXrayDifference(configured.XrayPath, active.XrayPath); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(a.out,
