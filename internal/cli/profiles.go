@@ -68,7 +68,10 @@ func (a *App) routeProfile(args []string) error {
 	if err != nil {
 		return errors.Join(applyErr, err)
 	}
-	return errors.Join(applyErr, a.printRouteSummary(settings, result.Active))
+	if applyErr != nil || result.Running && !settings.MatchesActiveRoute(result.Active) {
+		return errors.Join(applyErr, a.printRouteSummary(settings, result.Active))
+	}
+	return nil
 }
 
 func displayProfileText(value string) string {
@@ -101,18 +104,14 @@ func (a *App) routeFile(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(a.out, "Created profile: %s\nEdit rules: %s\nValidate: luch config validate\nSelect: luch route profile %s\nProfile selection is unchanged. See luch route --help for rule examples.\n", args[0], path, args[0])
+		_, err = fmt.Fprintf(a.out, "Edit rules: %s\nValidate: luch config validate\nSelect: luch route profile %s\n", path, args[0])
 		return err
 	}
 	control, ok := a.control.(application.RouteControl)
 	if !ok {
 		return errors.New("route runtime control is not configured")
 	}
-	if err := a.service.RemoveRoutingProfile(args[0], control); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintf(a.out, "Removed routing profile: %s\n", args[0])
-	return err
+	return a.service.RemoveRoutingProfile(args[0], control)
 }
 
 func (a *App) routeHelp() error {

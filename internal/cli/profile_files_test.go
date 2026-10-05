@@ -26,15 +26,17 @@ func TestProfileFileCLIWorkflowAndValidity(t *testing.T) {
 	run("add", "server")
 	run("use", "manual", "1")
 	run("config", "migrate")
+	if out.Len() != 0 {
+		t.Fatal("migration acknowledgement", out)
+	}
 	run("route", "add", "ru-direct")
 	path, err := a.service.RoutingProfilePath("ru-direct")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{path, "luch config validate", "luch route profile ru-direct", "selection is unchanged"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatal("missing creation instruction", want, out)
-		}
+	wantCreation := "Edit rules: " + path + "\nValidate: luch config validate\nSelect: luch route profile ru-direct\n"
+	if out.String() != wantCreation {
+		t.Fatal("incorrect creation instructions", out)
 	}
 	run("route", "path", "ru-direct")
 	if out.String() != path+"\n" {
@@ -59,8 +61,12 @@ func TestProfileFileCLIWorkflowAndValidity(t *testing.T) {
 		t.Fatal("invalid file passed validation")
 	}
 	run("route", "profile", "ru-direct")
-	if !strings.Contains(out.String(), "Routing profile: ru-direct") {
+	if out.Len() != 0 {
 		t.Fatal(out.String())
+	}
+	settings, err := a.service.Settings()
+	if err != nil || settings.Profile != "ru-direct" {
+		t.Fatal("profile selection did not persist", settings.Profile, err)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, []byte(content)) {
 		t.Fatal("selection rewrote user content")
@@ -74,7 +80,13 @@ func TestProfileFileCLIWorkflowAndValidity(t *testing.T) {
 	}
 	control.active = nil
 	run("route", "remove", "broken")
+	if out.Len() != 0 {
+		t.Fatal("profile removal acknowledgement", out)
+	}
 	run("config", "validate")
+	if out.Len() != 0 {
+		t.Fatal("validation acknowledgement", out)
+	}
 	renamed := filepath.Join(filepath.Dir(path), "personal.json")
 	if err := os.Rename(path, renamed); err != nil {
 		t.Fatal(err)

@@ -32,7 +32,7 @@ func TestRouteCLIStoppedUsageAndReadOnlySummary(t *testing.T) {
 	if err := a.Run([]string{"route", "direct"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "saved for next start") {
+	if out.Len() != 0 {
 		t.Fatal(out.String())
 	}
 	out.Reset()
@@ -93,7 +93,7 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 	if err := a.Run([]string{"route", "direct"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "need to reconnect") {
+	if out.String() != "Existing connections may need to reconnect.\n" {
 		t.Fatal(out.String())
 	}
 	out.Reset()

@@ -166,11 +166,7 @@ func (a *App) add(name string) error {
 	if err != nil {
 		return err
 	}
-	endpoint, err := a.service.AddManual(name, link)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(a.out, "Added %s to %s.\n", endpoint.Name, domain.ManualSource)
+	_, err = a.service.AddManual(name, link)
 	return err
 }
 
@@ -237,6 +233,9 @@ func (a *App) use(sourceName string, number int) error {
 		return applyErr
 	}
 	if !result.ManagerRunning {
+		if applyErr == nil {
+			return nil
+		}
 		if settings, err := a.service.Settings(); err == nil && settings.PolicyEnabled() && !settings.NeedsProxy() {
 			_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Saved routing profile is unchanged; Luch remains stopped.\n", selected.Source, selected.Name)
 			return errors.Join(applyErr, err)
@@ -269,16 +268,7 @@ func (a *App) use(sourceName string, number int) error {
 		}
 		return applyErr
 	}
-	if result.Active != nil && result.Active.Route == domain.RouteDirect {
-		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy routing. Active route remains direct.\n", selected.Source, selected.Name)
-		return err
-	}
-	if result.Active != nil && result.Active.Profile != "" && result.Active.Route == domain.RouteProxy {
-		_, err := fmt.Fprintf(a.out, "Selected [%s] %s for proxy actions. Active routing profile is unchanged.\n", selected.Source, selected.Name)
-		return err
-	}
-	_, err := fmt.Fprintf(a.out, "Selected and applied [%s] %s.\n", selected.Source, selected.Name)
-	return err
+	return nil
 }
 
 func (a *App) status() (retErr error) {
@@ -546,34 +536,17 @@ func (a *App) start(mode application.RuntimeMode) error {
 		return err
 	}
 	if active.Mode == application.RuntimeModeTUN {
-		dns, err := formatDNSPolicy(active.DNSPolicy)
-		if err != nil {
+		if _, err := formatDNSPolicy(active.DNSPolicy); err != nil {
 			return err
 		}
-		ipv4, err := formatRoutingState(active.IPv4Routing)
-		if err != nil {
+		if _, err := formatRoutingState(active.IPv4Routing); err != nil {
 			return err
 		}
-		ipv6, err := formatRoutingState(active.IPv6Routing)
-		if err != nil {
+		if _, err := formatRoutingState(active.IPv6Routing); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(a.out,
-			"Luch: running\nMode: TUN\nActive server: [%s] %s\nLocal proxy: 127.0.0.1:%d\nTUN interface: %s\nIPv4 TUN routes (main table): %s\nIPv6 TUN routes (main table): %s\nSystem DNS: %s\n",
-			active.Source, active.Server, active.Port, active.TUNInterface,
-			ipv4, ipv6, dns)
-		return err
 	}
-	if active.Profile != "" && active.Route == domain.RouteProxy {
-		_, err := fmt.Fprintf(a.out, "Started proxy on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
-		return err
-	}
-	if active.Route == domain.RouteDirect {
-		_, err = fmt.Fprintf(a.out, "Started direct on 127.0.0.1:%d.\n", active.Port)
-		return err
-	}
-	_, err = fmt.Fprintf(a.out, "Started [%s] %s on 127.0.0.1:%d.\n", active.Source, active.Server, active.Port)
-	return err
+	return nil
 }
 
 func (a *App) tunStatus(configured application.Status, selected string, active *application.ActiveRuntime) error {
@@ -636,11 +609,7 @@ func (a *App) stop() error {
 	if a.control == nil {
 		return errors.New("background runtime control is not configured")
 	}
-	if err := a.control.Stop(); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintln(a.out, "Stopped.")
-	return err
+	return a.control.Stop()
 }
 
 func (a *App) reload() error {
@@ -650,19 +619,7 @@ func (a *App) reload() error {
 	if a.control == nil {
 		return errors.New("background runtime control is not configured")
 	}
-	active, err := a.control.Reload()
-	if err != nil {
-		return err
-	}
-	if active.Profile != "" && active.Route == domain.RouteProxy {
-		_, err := fmt.Fprintf(a.out, "Reloaded proxy on 127.0.0.1:%d (%d rules, default: %s).\n", active.Port, active.RuleCount, active.DefaultRoute)
-		return err
-	}
-	if active.Route == domain.RouteDirect {
-		_, err := fmt.Fprintf(a.out, "Reloaded direct on 127.0.0.1:%d.\n", active.Port)
-		return err
-	}
-	_, err = fmt.Fprintf(a.out, "Reloaded [%s] %s on 127.0.0.1:%d.\n", active.Source, active.Server, active.Port)
+	_, err := a.control.Reload()
 	return err
 }
 
@@ -684,18 +641,10 @@ func (a *App) logs() error {
 
 func (a *App) config(args []string) error {
 	if len(args) == 1 && args[0] == "validate" {
-		if err := a.service.ValidateConfiguration(); err != nil {
-			return err
-		}
-		_, err := fmt.Fprintln(a.out, "Configuration is valid.")
-		return err
+		return a.service.ValidateConfiguration()
 	}
 	if len(args) == 1 && args[0] == "migrate" {
-		if err := a.service.MigrateRouting(); err != nil {
-			return err
-		}
-		_, err := fmt.Fprintln(a.out, "Routing profile files are ready. Run luch route profile to see paths and validity. No runtime changes were applied.")
-		return err
+		return a.service.MigrateRouting()
 	}
 	if len(args) == 1 && args[0] == "show" {
 		settings, err := a.service.BaseSettings()
@@ -713,7 +662,7 @@ func (a *App) config(args []string) error {
 		if err := a.service.SetPort(port); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(a.out, "Set proxy port to %d. Run luch reload if Luch is running.\n", port)
+		_, err = fmt.Fprintln(a.out, "Run luch reload if Luch is running.")
 		return err
 	}
 	return usage("usage: luch config show|validate|migrate | luch config set port NUMBER")
@@ -836,11 +785,7 @@ func (a *App) remove(name string) error {
 		_, err := fmt.Fprintln(a.out, "Cancelled.")
 		return err
 	}
-	if err := a.service.RemoveManual(name); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(a.out, "Removed %s.\n", name)
-	return err
+	return a.service.RemoveManual(name)
 }
 
 func (a *App) sub(args []string) error {
@@ -883,7 +828,7 @@ func (a *App) subAdd(name string) error {
 	if err != nil {
 		return err
 	}
-	return a.printSubscriptionResult("Added", result)
+	return a.printSubscriptionWarnings(result)
 }
 
 func (a *App) subUpdate(name string) error {
@@ -894,7 +839,7 @@ func (a *App) subUpdate(name string) error {
 	if err != nil {
 		return err
 	}
-	return a.printSubscriptionResult("Updated", result)
+	return a.printSubscriptionWarnings(result)
 }
 
 func (a *App) subRemove(name string) error {
@@ -912,19 +857,14 @@ func (a *App) subRemove(name string) error {
 		_, err := fmt.Fprintln(a.out, "Cancelled.")
 		return err
 	}
-	if err := a.service.RemoveSubscription(name); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(a.out, "Removed subscription %s.\n", name)
-	return err
+	return a.service.RemoveSubscription(name)
 }
 
-func (a *App) printSubscriptionResult(action string, result application.SubscriptionResult) error {
+func (a *App) printSubscriptionWarnings(result application.SubscriptionResult) error {
 	if result.Skipped == 0 {
-		_, err := fmt.Fprintf(a.out, "%s %s: %d VLESS endpoints.\n", action, result.Name, result.Endpoints)
-		return err
+		return nil
 	}
-	_, err := fmt.Fprintf(a.out, "%s %s: %d VLESS endpoints; skipped %d unsupported or invalid entries.\n", action, result.Name, result.Endpoints, result.Skipped)
+	_, err := fmt.Fprintf(a.out, "Subscription %s: skipped %d unsupported or invalid entries.\n", result.Name, result.Skipped)
 	return err
 }
 

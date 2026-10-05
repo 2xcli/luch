@@ -53,6 +53,9 @@ func TestSSHStructuredInputAndSecretPersistenceOptIn(t *testing.T) {
 		if strings.Contains(out.String()+errOut.String(), "significant spaces") {
 			t.Fatal("secret leaked to output")
 		}
+		if out.Len() != 0 {
+			t.Fatal("SSH add acknowledgement", out.String())
+		}
 		if err := app.Run([]string{"use", "manual", "1"}); err != nil {
 			t.Fatal(err)
 		}

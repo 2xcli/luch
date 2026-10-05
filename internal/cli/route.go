@@ -105,8 +105,7 @@ func (a *App) route(args []string) error {
 		return errors.Join(applyErr, err)
 	}
 	if !result.Running {
-		_, err := fmt.Fprintf(a.out, "Route %s saved for next start. Luch remains stopped.\n", mode)
-		return err
+		return nil
 	}
 	settings, err := a.service.Settings()
 	if err != nil {
@@ -120,9 +119,8 @@ func (a *App) route(args []string) error {
 		return err
 	}
 	if result.Unchanged {
-		_, err := fmt.Fprintf(a.out, "Route %s is already active.\n", mode)
-		return err
+		return nil
 	}
-	_, err = fmt.Fprintf(a.out, "Route %s is active. Existing connections may need to reconnect.\n", mode)
+	_, err = fmt.Fprintln(a.out, "Existing connections may need to reconnect.")
 	return err
 }

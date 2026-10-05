@@ -40,7 +40,7 @@ func TestPolicyCLIActivationSummaryOverridesAndFailedApply(t *testing.T) {
 	if err := a.Run([]string{"route", "rules"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "remains stopped") {
+	if out.Len() != 0 {
 		t.Fatal(out.String())
 	}
 	control.active = &application.ActiveRuntime{Route: domain.RouteProxy, Profile: "rules", Mode: application.RuntimeModeNormal, RuleCount: 1, DefaultRoute: domain.RouteDirect, PolicyFingerprint: policy.Fingerprint(), Port: 10808, XrayPath: "xray", StartedAt: time.Now()}

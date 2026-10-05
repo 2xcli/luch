@@ -233,11 +233,7 @@ func (a *App) addSSH(name string) error {
 	if !input.SavePassphrase {
 		config.Passphrase = ""
 	}
-	endpoint, err := a.service.AddSSH(name, config)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(a.out, "Added %s to manual (ssh %s).\n", endpoint.Name, endpoint.Address)
+	_, err = a.service.AddSSH(name, config)
 	return err
 }
 

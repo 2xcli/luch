@@ -362,6 +362,9 @@ func TestStandaloneWorkflowDoesNotPrintSecret(t *testing.T) {
 	if strings.Contains(out.String(), "vless://") || strings.Contains(out.String(), "123e4567") {
 		t.Fatalf("secret appeared in output: %q", out.String())
 	}
+	if out.Len() != 0 {
+		t.Fatalf("add acknowledgement = %q", out.String())
+	}
 
 	out.Reset()
 	if err := app.Run([]string{"list"}); err != nil {
@@ -383,7 +386,7 @@ func TestStandaloneWorkflowDoesNotPrintSecret(t *testing.T) {
 	if err := app.Run([]string{"use", "manual", "1"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Selected [manual] home") {
+	if out.Len() != 0 {
 		t.Fatalf("selection output = %q", out.String())
 	}
 
@@ -408,7 +411,7 @@ func TestRemoveRequiresConfirmationAndClearsSelection(t *testing.T) {
 	if err := app.Run([]string{"remove", "home"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(errOut.String(), "Remove home?") || !strings.Contains(out.String(), "Removed home") {
+	if !strings.Contains(errOut.String(), "Remove home?") || out.Len() != 0 {
 		t.Fatalf("remove output: stdout=%q stderr=%q", out.String(), errOut.String())
 	}
 	catalog, err := store.Read()
@@ -493,7 +496,7 @@ func TestSubscriptionWorkflowDoesNotPrintSecrets(t *testing.T) {
 	if strings.Contains(out.String(), privateURL) || strings.Contains(out.String(), "vless://") || strings.Contains(out.String(), "123e4567") {
 		t.Fatalf("secret appeared in add output: %q", out.String())
 	}
-	if !strings.Contains(out.String(), "2 VLESS endpoints") || !strings.Contains(out.String(), "skipped 2") {
+	if out.String() != "Subscription main: skipped 2 unsupported or invalid entries.\n" {
 		t.Fatalf("add output = %q", out.String())
 	}
 
@@ -520,6 +523,9 @@ func TestSubscriptionWorkflowDoesNotPrintSecrets(t *testing.T) {
 	if err := app.Run([]string{"sub", "update", "main"}); err != nil {
 		t.Fatal(err)
 	}
+	if out.Len() != 0 {
+		t.Fatalf("subscription update acknowledgement = %q", out.String())
+	}
 	catalog, err := store.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -536,8 +542,8 @@ func TestSubscriptionWorkflowDoesNotPrintSecrets(t *testing.T) {
 	if err := app.Run([]string{"sub", "remove", "main"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(errOut.String(), "Remove subscription main?") {
-		t.Fatalf("remove prompt = %q", errOut.String())
+	if !strings.Contains(errOut.String(), "Remove subscription main?") || out.Len() != 0 {
+		t.Fatalf("remove output: stdout=%q stderr=%q", out.String(), errOut.String())
 	}
 	catalog, err = store.Read()
 	if err != nil {
@@ -663,6 +669,9 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 		if err := app.Run(command); err != nil {
 			t.Fatalf("%v: %v", command, err)
 		}
+		if command[0] != "logs" && out.Len() != 0 {
+			t.Fatalf("%v acknowledgement = %q", command, out.String())
+		}
 	}
 	if !control.stopped || !control.foregroundRun {
 		t.Fatalf("control calls: stopped=%v foreground=%v", control.stopped, control.foregroundRun)
@@ -711,7 +720,7 @@ func TestUseStoresOnlyWhenStoppedAndAppliesExpectedSelectionWhenRunning(t *testi
 	if err := app.Run([]string{"use", "manual", "2"}); err != nil {
 		t.Fatal(err)
 	}
-	if stopped.applyExpected != "" || !strings.Contains(out.String(), "It will be used on next start") {
+	if stopped.applyExpected != "" || out.Len() != 0 {
 		t.Fatalf("stopped use output=%q expected=%q", out.String(), stopped.applyExpected)
 	}
 
@@ -733,7 +742,7 @@ func TestUseStoresOnlyWhenStoppedAndAppliesExpectedSelectionWhenRunning(t *testi
 	if err := app.Run([]string{"use", "manual", "2"}); err != nil {
 		t.Fatal(err)
 	}
-	if running.applyExpected != second.EndpointID || !strings.Contains(out.String(), "Selected and applied [manual] two") {
+	if running.applyExpected != second.EndpointID || out.Len() != 0 {
 		t.Fatalf("running use output=%q expected=%q", out.String(), running.applyExpected)
 	}
 }
@@ -775,7 +784,7 @@ func TestUseApplyFailureKeepsDesiredSelectionAndReportsActiveServer(t *testing.T
 	}
 }
 
-func TestStartTUNPassesExplicitModeAndPrintsSafeState(t *testing.T) {
+func TestStartTUNPassesExplicitModeWithoutAcknowledgement(t *testing.T) {
 	control := &fakeControl{startResult: application.ActiveRuntime{
 		Source: "manual", Server: "home", Port: 10808,
 		Mode: application.RuntimeModeTUN, Health: application.RuntimeHealthReady,
@@ -791,14 +800,8 @@ func TestStartTUNPassesExplicitModeAndPrintsSafeState(t *testing.T) {
 	if control.startMode != application.RuntimeModeTUN {
 		t.Fatalf("start mode = %q", control.startMode)
 	}
-	for _, expected := range []string{
-		"Mode: TUN", "Active server: [manual] home", "TUN interface: luch0",
-		"IPv4 TUN routes (main table): ready", "IPv6 TUN routes (main table): unavailable",
-		"System DNS: unchanged by Luch",
-	} {
-		if !strings.Contains(out.String(), expected) {
-			t.Fatalf("TUN start output missing %q: %q", expected, out.String())
-		}
+	if out.Len() != 0 {
+		t.Fatalf("TUN start acknowledgement = %q", out.String())
 	}
 	if err := app.Run([]string{"start", "--unknown"}); err == nil || ExitCode(err) != 2 {
 		t.Fatalf("invalid start flag error = %v", err)
