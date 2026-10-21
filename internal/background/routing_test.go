@@ -15,7 +15,6 @@ import (
 	"luch/internal/application"
 	"luch/internal/domain"
 	"luch/internal/runtimeguard"
-	"luch/internal/xray"
 )
 
 func stopRouteFixture(t *testing.T, f *backgroundFixture, done <-chan error) {
@@ -279,13 +278,14 @@ func TestRouteAndTUNExcludeEachOtherBeforeMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend := &fakeTUNBackend{}
-	m := &manager{service: f.service, runtime: xray.NewRuntime(f.paths.RuntimeDir, f.paths.XrayConfig, nil, nil), paths: f.paths, log: f.log, mode: application.RuntimeModeTUN, tunBackend: backend}
-	if err := m.serve(nil); err == nil || !strings.Contains(err.Error(), "TUN requires proxy") || backend.prepareCalls != 0 {
-		t.Fatalf("direct TUN: %v prepare=%d", err, backend.prepareCalls)
+	ready, done := startTUNManager(t, f, backend)
+	defer stopRouteFixture(t, f, done)
+	if ready.Active.Route != domain.RouteProxy || ready.Active.Profile != "" || backend.prepareCalls != 1 {
+		t.Fatalf("TUN applied dormant direct settings: %+v", ready.Active)
 	}
 }
 
-func TestActiveTUNRejectsRouteAndManualDirectReloadBeforeHelperWork(t *testing.T) {
+func TestActiveTUNRejectsRouteAndIgnoresDormantDirectReload(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	backend := &fakeTUNBackend{}
 	ready, done := startTUNManager(t, f, backend)
@@ -303,7 +303,7 @@ func TestActiveTUNRejectsRouteAndManualDirectReloadBeforeHelperWork(t *testing.T
 		t.Fatal(err)
 	}
 	response, err := f.client.call("reload")
-	if err == nil || response.Active == nil || !response.Active.StartedAt.Equal(ready.Active.StartedAt) || backend.prepareCalls != 1 {
+	if err != nil || response.Active == nil || !response.Active.StartedAt.Equal(ready.Active.StartedAt) || backend.prepareCalls != 1 || response.Active.Route != domain.RouteProxy {
 		t.Fatalf("TUN direct reload: %+v %v prepares=%d", response, err, backend.prepareCalls)
 	}
 }

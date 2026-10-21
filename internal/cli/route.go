@@ -9,6 +9,9 @@ import (
 )
 
 func (a *App) printRouteSummary(settings application.Settings, active *application.ActiveRuntime) error {
+	if active != nil && active.Mode == application.RuntimeModeTUN && !active.LegacyRouting {
+		return a.printStatusRouteSummary(settings, active)
+	}
 	configured := settings.GlobalMode()
 	current := "stopped"
 	if active != nil {
@@ -58,11 +61,6 @@ func (a *App) route(args []string) error {
 		if settingsErr != nil && !errors.As(settingsErr, &profileErr) {
 			return settingsErr
 		}
-		if settingsErr != nil {
-			if _, err := fmt.Fprintf(a.out, "Routing error: %v\n", settingsErr); err != nil {
-				return err
-			}
-		}
 		if a.control == nil {
 			return errors.New("runtime control is not configured")
 		}
@@ -70,6 +68,18 @@ func (a *App) route(args []string) error {
 		if err != nil {
 			_, writeErr := fmt.Fprintf(a.out, "Configured mode: %s\nActive mode: unknown\n", settings.Route.Effective())
 			return errors.Join(err, writeErr)
+		}
+		if settingsErr != nil {
+			label := "Routing error"
+			if active != nil && active.Mode == application.RuntimeModeTUN {
+				label = "Normal routing error"
+			}
+			if _, err := fmt.Fprintf(a.out, "%s: %v\n", label, settingsErr); err != nil {
+				return err
+			}
+			if active != nil && active.Mode == application.RuntimeModeTUN {
+				settingsErr = nil
+			}
 		}
 		return errors.Join(settingsErr, a.printRouteSummary(settings, active))
 	}

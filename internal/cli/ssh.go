@@ -334,7 +334,7 @@ func (a *App) runtimeCredentials(mode application.RuntimeMode, source string, nu
 	if a.service == nil {
 		return nil
 	}
-	settings, err := a.service.Settings()
+	settings, err := a.service.SettingsForMode(mode)
 	if err != nil {
 		return err
 	}

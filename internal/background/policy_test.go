@@ -114,7 +114,7 @@ func TestPolicyLifecycleOverridesStaleApplyAndExactRollback(t *testing.T) {
 	}
 }
 
-func TestPolicyEmptyCatalogPersistenceAndTUNExclusion(t *testing.T) {
+func TestPolicyEmptyCatalogPersistenceAndTUNRequiresServer(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	if err := f.service.RemoveManual("one"); err != nil {
 		t.Fatal(err)
@@ -130,8 +130,8 @@ func TestPolicyEmptyCatalogPersistenceAndTUNExclusion(t *testing.T) {
 	}
 	backend := &fakeTUNBackend{}
 	m := &manager{service: f.service, runtime: xray.NewRuntime(f.paths.RuntimeDir, f.paths.XrayConfig, nil, nil), paths: f.paths, log: f.log, mode: application.RuntimeModeTUN, tunBackend: backend}
-	if err := m.serve(nil); err == nil || backend.prepareCalls != 0 {
-		t.Fatalf("TUN accepted rules: %v", err)
+	if err := m.serve(nil); err == nil || !strings.Contains(err.Error(), "no endpoint selected") || backend.prepareCalls != 0 {
+		t.Fatalf("TUN accepted missing server: %v", err)
 	}
 	writeFixturePolicy(t, f, domain.RouteDirect, fixturePolicy("proxy.test", domain.RouteProxy))
 	before, _ := os.ReadFile(f.paths.ConfigFile)
@@ -144,7 +144,7 @@ func TestPolicyEmptyCatalogPersistenceAndTUNExclusion(t *testing.T) {
 	}
 }
 
-func TestPolicyTUNReloadRejectedBeforeNewHelperWork(t *testing.T) {
+func TestPolicyTUNReloadIgnoresDormantRulesWithoutNewHelperWork(t *testing.T) {
 	f := newBackgroundFixture(t, "one.example", freePort(t))
 	backend := &fakeTUNBackend{}
 	ready, done := startTUNManager(t, f, backend)
@@ -160,7 +160,7 @@ func TestPolicyTUNReloadRejectedBeforeNewHelperWork(t *testing.T) {
 	}
 	writeFixturePolicy(t, f, domain.RouteRules, fixturePolicy("direct.test", domain.RouteDirect))
 	response, err := f.client.call("reload")
-	if err == nil || response.Active == nil || !response.Active.StartedAt.Equal(ready.Active.StartedAt) || backend.prepareCalls != 1 {
+	if err != nil || response.Active == nil || !response.Active.StartedAt.Equal(ready.Active.StartedAt) || backend.prepareCalls != 1 || response.Active.Profile != "" {
 		t.Fatalf("TUN rules reload: %v", err)
 	}
 }

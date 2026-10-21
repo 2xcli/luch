@@ -9,12 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"sync"
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/diagnostic"
 	"luch/internal/runtimeguard"
 )
 
@@ -61,7 +63,8 @@ func (r *Runtime) VerifyProxyHTTPS(ctx context.Context, proxyAddress, rawTarget 
 	verifyCtx, cancel := context.WithTimeout(ctx, probeOperationTimeout)
 	defer cancel()
 	if _, err := r.probeHTTPS(verifyCtx, proxyAddress, target); err != nil {
-		return fmt.Errorf("TUN HTTPS readiness failed: %s", safeProbeFailure(err))
+		// Keep the closed failure category typed without retaining remote text.
+		return fmt.Errorf("TUN HTTPS readiness failed: %w", application.NewProbeError(safeProbeFailure(err), nil))
 	}
 	return nil
 }
@@ -193,10 +196,18 @@ func negotiateSOCKS5(connection net.Conn) error {
 	return nil
 }
 
-func (r *Runtime) probeHTTPS(ctx context.Context, proxyAddress string, target *url.URL) (application.ProbeMeasurement, error) {
+func (r *Runtime) probeHTTPS(ctx context.Context, proxyAddress string, target *url.URL) (measurement application.ProbeMeasurement, returnErr error) {
+	ctx, probe := diagnostic.Begin(ctx, r.diagnostic, "probe_https")
+	defer func() { probe.End(returnErr) }()
+	dial := socksDialer(proxyAddress)
 	transport := &http.Transport{
-		Proxy:                  nil,
-		DialContext:            socksDialer(proxyAddress),
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			ctx, step := diagnostic.Begin(ctx, r.diagnostic, "probe_socks_connect")
+			connection, err := dial(ctx, network, address)
+			step.End(err)
+			return connection, err
+		},
 		TLSClientConfig:        cloneTLSConfig(r.probeTLSConfig),
 		ForceAttemptHTTP2:      true,
 		DisableKeepAlives:      true,
@@ -220,8 +231,33 @@ func (r *Runtime) probeHTTPS(ctx context.Context, proxyAddress string, target *u
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("User-Agent", "luch-check/1")
+	if r.diagnostic != nil {
+		// Trace protocol phases only. Never retain target, certificate or headers.
+		var traceMu sync.Mutex
+		var tlsStep *diagnostic.Step
+		request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+			TLSHandshakeStart: func() {
+				traceMu.Lock()
+				defer traceMu.Unlock()
+				_, tlsStep = diagnostic.Begin(ctx, r.diagnostic, "probe_tls")
+			},
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				traceMu.Lock()
+				defer traceMu.Unlock()
+				tlsStep.End(err)
+			},
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				diagnostic.Emit(r.diagnostic, "probe_request_written", "op_id", diagnostic.OperationID(ctx), "error", diagnostic.Error(info.Err))
+			},
+			GotFirstResponseByte: func() {
+				diagnostic.Emit(r.diagnostic, "probe_response_started", "op_id", diagnostic.OperationID(ctx))
+			},
+		}))
+	}
 	started := time.Now()
+	_, headers := diagnostic.Begin(ctx, r.diagnostic, "probe_response_headers")
 	response, err := client.Do(request)
+	headers.End(err)
 	latency := time.Since(started)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -241,8 +277,13 @@ func (r *Runtime) probeHTTPS(ctx context.Context, proxyAddress string, target *u
 			application.ProbeFailureHTTP, fmt.Errorf("check target returned HTTP %d", response.StatusCode),
 		)
 	}
+	_, body := diagnostic.Begin(ctx, r.diagnostic, "probe_response_body")
 	read, err := io.Copy(io.Discard, io.LimitReader(response.Body, probeBodyLimit+1))
+	body.End(err)
 	if err != nil {
+		if ctx.Err() != nil {
+			return application.ProbeMeasurement{}, contextProbeError(ctx.Err())
+		}
 		return application.ProbeMeasurement{}, application.NewProbeError(application.ProbeFailureNetwork, err)
 	}
 	if read > probeBodyLimit {

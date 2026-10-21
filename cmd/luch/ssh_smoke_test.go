@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 
 	"luch/internal/testutil/sshserver"
 )
@@ -63,6 +64,25 @@ func TestSSHDetachedCLISmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	environment := append(os.Environ(), "XDG_CONFIG_HOME="+configRoot, "XDG_DATA_HOME="+filepath.Join(root, "data"), "XDG_STATE_HOME="+filepath.Join(root, "state"), "XDG_RUNTIME_DIR="+filepath.Join(root, "run"), "SSL_CERT_FILE="+certPath)
+	managerPID := 0
+	waitManagerExit := func() {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for managerPID != 0 {
+			stat, err := os.ReadFile("/proc/" + strconv.Itoa(managerPID) + "/stat")
+			// A reaped process or zombie can no longer write fixture files.
+			stateAt := bytes.LastIndexByte(stat, ')') + 2
+			if os.IsNotExist(err) || err == nil && stateAt < len(stat) && (stat[stateAt] == 'Z' || stat[stateAt] == 'X') {
+				managerPID = 0
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("detached fixture manager %d did not exit after stop", managerPID)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	run := func(input string, args ...string) string {
 		t.Helper()
 		command := exec.Command(binary, args...)
@@ -75,6 +95,30 @@ func TestSSHDetachedCLISmoke(t *testing.T) {
 		}
 		if bytes.Contains(output, []byte(server.Config.Password)) {
 			t.Fatal("CLI disclosed secret")
+		}
+		if args[0] == "start" {
+			// Stop acknowledges core shutdown before the detached manager finishes
+			// draining diagnostics. Own its lifetime before TempDir cleanup.
+			connection, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(root, "run", "luch", "control.sock"), Net: "unix"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := connection.SyscallConn()
+			if err != nil {
+				connection.Close()
+				t.Fatal(err)
+			}
+			var peer *unix.Ucred
+			var peerErr error
+			err = raw.Control(func(fd uintptr) { peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
+			connection.Close()
+			if err != nil || peerErr != nil {
+				t.Fatal(err, peerErr)
+			}
+			managerPID = int(peer.Pid)
+		}
+		if args[0] == "stop" {
+			waitManagerExit()
 		}
 		return string(output)
 	}
@@ -90,6 +134,7 @@ func TestSSHDetachedCLISmoke(t *testing.T) {
 			command := exec.Command(binary, "stop")
 			command.Env = environment
 			command.Run()
+			waitManagerExit()
 		}
 	}()
 	run(server.Config.Password+"\n", "start")

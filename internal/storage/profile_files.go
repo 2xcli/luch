@@ -140,7 +140,8 @@ func (s *ConfigStore) resolveSettings(c Config) (application.Settings, error) {
 	return settings, nil
 }
 
-// BaseSettings is for diagnostics and independent checks, never runtime startup.
+// BaseSettings omits file-backed normal routing for independent checks,
+// diagnostics and TUN, whose effective target is always all-proxy.
 func (s *ConfigStore) BaseSettings() (application.Settings, error) {
 	c, err := s.Read()
 	if err != nil {

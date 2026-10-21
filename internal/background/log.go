@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"luch/internal/diagnostic"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 type logFile struct {
 	path string
 	mu   sync.Mutex
+	sink diagnostic.Sink
 }
 
 func newLogFile(path string) *logFile {
@@ -27,11 +30,32 @@ func newLogFile(path string) *logFile {
 }
 
 func (l *logFile) event(name string, fields ...string) error {
+	if l.sink != nil {
+		// Existing lifecycle callers can carry validation/remote errors. Persist
+		// categories rather than the free-form error or user display labels.
+		safe := make([]string, 0, len(fields))
+		for index := 0; index+1 < len(fields); index += 2 {
+			key, value := fields[index], fields[index+1]
+			if key == "error" {
+				value = diagnostic.Classify(value)
+			}
+			if key == "source" || key == "server" {
+				continue
+			}
+			safe = append(safe, key, value)
+		}
+		diagnostic.Emit(l.sink, name, safe...)
+		return nil
+	}
+	return l.writeEvent(diagnostic.Event{Time: time.Now(), Name: name, Fields: fields})
+}
+
+func (l *logFile) writeEvent(event diagnostic.Event) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	line := time.Now().UTC().Format(time.RFC3339Nano) + " event=" + safeLogValue(name)
-	for index := 0; index+1 < len(fields); index += 2 {
-		line += " " + safeLogKey(fields[index]) + "=" + safeLogValue(fields[index+1])
+	line := event.Time.UTC().Format(time.RFC3339Nano) + " event=" + safeLogValue(event.Name)
+	for index := 0; index+1 < len(event.Fields); index += 2 {
+		line += " " + safeLogKey(event.Fields[index]) + "=" + safeLogValue(event.Fields[index+1])
 	}
 	line += "\n"
 	if err := l.rotateIfNeeded(int64(len(line))); err != nil {

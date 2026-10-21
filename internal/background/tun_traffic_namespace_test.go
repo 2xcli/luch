@@ -195,6 +195,62 @@ func TestNamespaceTUNTrafficMatrix(t *testing.T) {
 	t.Run("dns-loopback-direct", func(t *testing.T) {
 		assertLoopbackDNS(t)
 	})
+	t.Run("sustained-concurrent-tcp-udp", func(t *testing.T) {
+		// Keep all four flows active beyond the 15-second startup probe window.
+		for _, family := range []struct{ network, host string }{
+			{"4", trafficPublicIPv4}, {"6", trafficPublicIPv6},
+		} {
+			t.Run("tcp-ipv"+family.network, func(t *testing.T) {
+				t.Parallel()
+				deadline := time.Now().Add(30 * time.Second)
+				var completed int
+				var slowest time.Duration
+				for time.Now().Before(deadline) {
+					started := time.Now()
+					assertHTTPBody(t, net.JoinHostPort(family.host, fmt.Sprint(trafficHTTPPort)), len(trafficBody))
+					slowest = max(slowest, time.Since(started))
+					completed++
+					time.Sleep(50 * time.Millisecond)
+				}
+				t.Logf("TCP completed=%d bytes=%d max_request=%s", completed, completed*len(trafficBody), slowest)
+			})
+			t.Run("udp-ipv"+family.network, func(t *testing.T) {
+				t.Parallel()
+				connection, err := net.DialTimeout("udp"+family.network, net.JoinHostPort(family.host, fmt.Sprint(trafficUDPPort)), 3*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer connection.Close()
+				deadline := time.Now().Add(30 * time.Second)
+				var completed uint64
+				var slowest time.Duration
+				response := make([]byte, 4097)
+				for time.Now().Before(deadline) {
+					size := []int{64, 1200, 4096}[completed%3]
+					payload := bytes.Repeat([]byte{byte(completed)}, size)
+					binary.BigEndian.PutUint64(payload, completed)
+					started := time.Now()
+					if err := connection.SetDeadline(started.Add(3 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := connection.Write(payload); err != nil {
+						t.Fatal(err)
+					}
+					n, err := connection.Read(response)
+					if err != nil {
+						t.Fatalf("UDP sequence=%d: %v", completed, err)
+					}
+					if !bytes.Equal(payload, response[:n]) {
+						t.Fatalf("UDP sequence=%d mismatch", completed)
+					}
+					slowest = max(slowest, time.Since(started))
+					completed++
+					time.Sleep(20 * time.Millisecond)
+				}
+				t.Logf("UDP sent=%d received=%d lost=0 max_rtt=%s", completed, completed, slowest)
+			})
+		}
+	})
 
 	if err := session.Stop(2 * time.Second); err != nil {
 		t.Fatal(err)

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,65 @@ import (
 	"luch/internal/application"
 	"luch/internal/domain"
 )
+
+func TestTUNCLIUsesDormantProfileIndependently(t *testing.T) {
+	a, _, out, errOut := newTestApp(t, "", cliTestLink)
+	control := &fakeControl{}
+	a.control = control
+	for _, args := range [][]string{{"add", "home"}, {"use", "manual", "1"}, {"config", "migrate"}} {
+		if err := a.Run(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path, err := a.service.RoutingProfilePath("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("broken dormant profile"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target, err := a.service.RuntimeTargetForMode(context.Background(), application.RuntimeModeTUN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := application.ActiveRuntime{Mode: application.RuntimeModeTUN, Route: domain.RouteProxy,
+		Health: application.RuntimeHealthDegraded, Source: target.Selection.Source, Server: target.Selection.Name,
+		EndpointID: target.Selection.EndpointID, Port: target.Settings.Port, TUNInterface: "luch0",
+		IPv4Routing: application.RoutingReady, IPv6Routing: application.RoutingUnavailable,
+		DNSPolicy: application.DNSPolicyUnchangedSystem}
+	control.startResult, control.reloadResult, control.active = active, active, &active
+	for _, args := range [][]string{{"start", "--tun"}, {"reload"}, {"use", "manual", "1"}} {
+		errOut.Reset()
+		if err := a.Run(args); err != nil {
+			t.Fatal(args, err)
+		}
+		if !strings.Contains(errOut.String(), "Startup HTTPS check timed out; TUN remains running") {
+			t.Fatal("missing warning", args, errOut)
+		}
+	}
+	out.Reset()
+	if err := a.Run([]string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Normal routing error:", "Route: proxy (all TUN traffic)", "Normal profile: default", "Startup HTTPS check: timed out"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatal("missing TUN status", want, out)
+		}
+	}
+	if strings.Contains(out.String(), "Pending profile:") {
+		t.Fatal("normal profile mislabeled pending for TUN", out)
+	}
+	out.Reset()
+	if err := a.Run([]string{"route"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Normal profile: default") || strings.Contains(out.String(), "pending apply") {
+		t.Fatal("route query contradicts TUN status", out)
+	}
+	if _, err := a.service.RuntimeTarget(); err == nil {
+		t.Fatal("normal mode ignored invalid profile")
+	}
+}
 
 func TestProfileFileCLIWorkflowAndValidity(t *testing.T) {
 	a, _, out, _ := newTestApp(t, "", cliTestLink)

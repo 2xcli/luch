@@ -105,7 +105,7 @@ func (t RuntimeTarget) ValidateTUN() error {
 		return errors.New("TUN is not supported with SSH; use luch start without --tun")
 	}
 	if t.Settings.GlobalMode() != domain.RouteProxy || t.Settings.PolicyEnabled() && (len(t.Settings.Policy.Rules) != 0 || t.Settings.Policy.Default != domain.RouteProxy) {
-		return errors.New("TUN requires proxy routing; stop TUN before changing route, then use luch route proxy before starting TUN")
+		return errors.New("TUN runtime requires an all-proxy target")
 	}
 	return nil
 }

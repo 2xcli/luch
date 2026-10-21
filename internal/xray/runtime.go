@@ -25,6 +25,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"luch/internal/application"
+	"luch/internal/diagnostic"
 	"luch/internal/domain"
 )
 
@@ -56,6 +57,7 @@ type Runtime struct {
 	validationTimeout time.Duration
 	probeReadyTimeout time.Duration
 	probeTLSConfig    *tls.Config
+	diagnostic        diagnostic.Sink
 }
 
 // Lease owns the single-runtime lock for one foreground or background manager.
@@ -71,10 +73,11 @@ type Lease struct {
 
 // Session owns one started Xray process group.
 type Session struct {
-	command *exec.Cmd
-	done    chan struct{}
-	mu      sync.Mutex
-	result  error
+	command     *exec.Cmd
+	done        chan struct{}
+	mu          sync.Mutex
+	result      error
+	observation *processObservation
 }
 
 // ProcessError preserves the exit status of a successfully started Xray child.
@@ -348,7 +351,9 @@ func (l *Lease) StartTUNContext(
 	command := r.command(executable, environment, "run", "-c", r.configPath)
 	command.ExtraFiles = []*os.File{descriptor}
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	session := &Session{command: command, done: make(chan struct{})}
+	observedTarget := application.RuntimeTarget{Endpoint: endpoint, Settings: application.Settings{Port: localPort, XrayPath: configuredPath}}
+	observation := r.observeCommand(ctx, command, observedTarget)
+	session := &Session{command: command, done: make(chan struct{}), observation: observation}
 	started := make(chan error, 1)
 	consumed = true
 	go func() {
@@ -356,6 +361,11 @@ func (l *Lease) StartTUNContext(
 		defer runtime.UnlockOSThread()
 		startErr := command.Start()
 		_ = descriptor.Close()
+		if startErr == nil {
+			observation.start(command.Process.Pid)
+		} else {
+			observation.finish(startErr)
+		}
 		started <- startErr
 		if startErr != nil {
 			return
@@ -386,7 +396,7 @@ func (l *Lease) StartTargetContext(
 		return nil, errors.New("Xray session is already active")
 	}
 	r := l.runtime
-	target, err := l.prepareSSHLocked(target)
+	target, err := l.prepareSSHLocked(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -413,11 +423,14 @@ func (l *Lease) StartTargetContext(
 	}
 	command := r.command(executable, environment, "run", "-c", r.configPath)
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	observation := r.observeCommand(ctx, command, target)
 	if err := command.Start(); err != nil {
+		observation.finish(err)
 		_ = os.Remove(r.configPath)
 		return nil, fmt.Errorf("start Xray: %w", err)
 	}
-	session := &Session{command: command, done: make(chan struct{})}
+	observation.start(command.Process.Pid)
+	session := &Session{command: command, done: make(chan struct{}), observation: observation}
 	l.session = session
 	go func() {
 		l.completeSession(session, command.Wait())
@@ -427,6 +440,7 @@ func (l *Lease) StartTargetContext(
 
 func (l *Lease) completeSession(session *Session, waitErr error) {
 	result := processResult(waitErr)
+	session.observation.finish(result)
 	_ = os.Remove(l.runtime.configPath)
 	session.mu.Lock()
 	session.result = result
@@ -466,7 +480,7 @@ func (l *Lease) ValidateTargetContext(ctx context.Context, target application.Ru
 	l.mu.Unlock()
 	r := l.runtime
 	l.mu.Lock()
-	target, err := l.prepareSSHLocked(target)
+	target, err := l.prepareSSHLocked(ctx, target)
 	l.mu.Unlock()
 	if err != nil {
 		return err
@@ -542,7 +556,13 @@ func (s *Session) Stop(timeout time.Duration) error {
 	return s.StopContext(context.Background(), timeout)
 }
 
-func (s *Session) StopContext(ctx context.Context, timeout time.Duration) error {
+func (s *Session) StopContext(ctx context.Context, timeout time.Duration) (returnErr error) {
+	var sink diagnostic.Sink
+	if s.observation != nil {
+		sink = s.observation.sink
+	}
+	ctx, step := diagnostic.Begin(ctx, sink, "xray_stop", "xray_pid", fmt.Sprint(s.PID()))
+	defer func() { step.End(returnErr) }()
 	select {
 	case <-s.done:
 		return nil
@@ -559,12 +579,14 @@ func (s *Session) StopContext(ctx context.Context, timeout time.Duration) error 
 	case <-s.done:
 		return nil
 	case <-timer.C:
+		diagnostic.Emit(sink, "xray_stop_escalation", "op_id", diagnostic.OperationID(ctx), "reason", "term_timeout", "xray_pid", fmt.Sprint(s.PID()))
 		if err := syscall.Kill(-s.command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("kill Xray after stop timeout: %w", err)
 		}
 		<-s.done
 		return nil
 	case <-ctx.Done():
+		diagnostic.Emit(sink, "xray_stop_escalation", "op_id", diagnostic.OperationID(ctx), "reason", "operation_deadline", "xray_pid", fmt.Sprint(s.PID()))
 		if err := syscall.Kill(-s.command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return errors.Join(ctx.Err(), fmt.Errorf("kill Xray after operation deadline: %w", err))
 		}
@@ -580,10 +602,12 @@ func (r *Runtime) validate(
 	configPath string,
 	config []byte,
 	quiet bool,
-) error {
+) (returnErr error) {
+	ctx, step := diagnostic.Begin(ctx, r.diagnostic, "xray_validate")
+	defer func() { step.End(returnErr) }()
 	command := r.command(executable, environment, "run", "-test", "-c", configPath)
 	var diagnostic *tailBuffer
-	if quiet {
+	if quiet || r.diagnostic != nil {
 		diagnostic = &tailBuffer{limit: diagnosticCaptureLimit}
 		command.Stdout = diagnostic
 		command.Stderr = diagnostic
@@ -617,7 +641,9 @@ func (r *Runtime) validate(
 	return nil
 }
 
-func (r *Runtime) validateTUNSchema(ctx context.Context, executable string, environment []string, config []byte) error {
+func (r *Runtime) validateTUNSchema(ctx context.Context, executable string, environment []string, config []byte) (returnErr error) {
+	ctx, step := diagnostic.Begin(ctx, r.diagnostic, "xray_validate", "validation", "tun_schema")
+	defer func() { step.End(returnErr) }()
 	configPath, cleanupConfig, err := writePrivateCandidate(r.runtimeDir, config)
 	if err != nil {
 		return err

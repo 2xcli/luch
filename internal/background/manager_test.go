@@ -225,6 +225,12 @@ func TestBackgroundXrayHelper(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(configPath), "fail-start")); err == nil {
 		os.Exit(42)
 	}
+	if os.Getenv("LUCH_BACKGROUND_XRAY_DIAGNOSTICS") == "1" {
+		fmt.Println("Xray 26.6.22 (synthetic)")
+		for range 3 {
+			fmt.Fprintf(os.Stderr, "[Warning] proxy/vless/outbound: dial tcp:private-site.example:443 > i/o timeout uuid=%s shortId=tiny\n", backgroundTestUUID)
+		}
+	}
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", config.Inbounds[0].Port))
 	if err != nil {
 		os.Exit(63)
@@ -523,7 +529,11 @@ func TestTUNManagerApplyPreservesMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := fixture.client.applySelection(selected.EndpointID, fixtureFingerprint(t, fixture))
+	target, err := fixture.service.RuntimeTargetForMode(context.Background(), application.RuntimeModeTUN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := fixture.client.applySelection(selected.EndpointID, target.Fingerprint())
 	if err != nil {
 		t.Fatal(err)
 	}

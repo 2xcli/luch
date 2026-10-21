@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"luch/internal/application"
+	"luch/internal/diagnostic"
 	"luch/internal/protocol/vless"
 	"luch/internal/runtimeguard"
 )
@@ -87,11 +88,50 @@ func TestRuntimeVerifyProxyHTTPSUsesExistingSOCKS(t *testing.T) {
 
 	runtime := NewRuntime(t.TempDir(), filepath.Join(t.TempDir(), "xray.json"), nil, nil)
 	runtime.probeTLSConfig = target.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	var events []diagnostic.Event
+	recorder := diagnostic.NewRecorder(func(event diagnostic.Event) error { events = append(events, event); return nil })
+	runtime.Observe(recorder)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := runtime.VerifyProxyHTTPS(ctx, listener.Addr().String(), target.URL+"/ready"); err != nil {
 		t.Fatal(err)
 	}
+	recorder.Close(time.Second)
+	logged := fmt.Sprint(events)
+	for _, phase := range []string{"probe_socks_connect", "probe_tls", "probe_request_written", "probe_response_started", "probe_response_headers", "probe_response_body"} {
+		if !strings.Contains(logged, phase) {
+			t.Fatalf("missing %s: %s", phase, logged)
+		}
+	}
+	if strings.Contains(logged, target.URL) || strings.Contains(logged, "/ready") {
+		t.Fatal("probe trace leaked target", logged)
+	}
+}
+
+func TestTUNReadinessTimeoutRetainsSafeTypedFailure(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		connection, err := listener.Accept()
+		if err == nil {
+			defer connection.Close()
+			_, _ = io.Copy(io.Discard, connection)
+		}
+	}()
+	runtime := NewRuntime(t.TempDir(), "", nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = runtime.VerifyProxyHTTPS(ctx, listener.Addr().String(), "https://private.invalid/secret")
+	var failure *application.ProbeError
+	if !errors.As(err, &failure) || failure.Failure != application.ProbeFailureTimeout || err.Error() != "TUN HTTPS readiness failed: timeout" {
+		t.Fatalf("unsafe/untyped timeout: %v", err)
+	}
+	<-done
 }
 
 func TestRuntimeVerifyProxyHTTPSReturnsOnlySafeFailureCategory(t *testing.T) {

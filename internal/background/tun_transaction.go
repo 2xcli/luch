@@ -36,6 +36,8 @@ type tunTransaction struct {
 	prepared tun.Prepared
 	core     tunManagedCore
 	recovery tunRecoveryRecorder
+	// A startup HTTPS timeout does not invalidate verified network ownership.
+	trafficUnverified bool
 }
 
 func startTUNTransaction(

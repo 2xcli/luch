@@ -3,6 +3,7 @@ package sshproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"luch/internal/diagnostic"
 	"luch/internal/domain"
 )
 
@@ -28,9 +30,10 @@ type transport struct {
 	pending           chan struct{}
 	keepaliveInterval time.Duration
 	keepaliveTimeout  time.Duration
+	diagnostic        diagnostic.Sink
 }
 
-func newTransport(parent context.Context, config domain.SSHConfig) (*transport, error) {
+func newTransport(parent context.Context, config domain.SSHConfig, observers ...diagnostic.Sink) (*transport, error) {
 	config, err := config.Normalize()
 	if err != nil {
 		return nil, err
@@ -40,7 +43,11 @@ func newTransport(parent context.Context, config domain.SSHConfig) (*transport, 
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	return &transport{ctx: ctx, cancel: cancel, config: auth, address: config.Address(), changed: make(chan struct{}), pending: make(chan struct{}, 64), keepaliveInterval: 15 * time.Second, keepaliveTimeout: 5 * time.Second}, nil
+	var sink diagnostic.Sink
+	if len(observers) > 0 {
+		sink = diagnostic.With(observers[0], "transport_id", diagnostic.ID())
+	}
+	return &transport{ctx: ctx, cancel: cancel, config: auth, address: config.Address(), changed: make(chan struct{}), pending: make(chan struct{}, 64), keepaliveInterval: 15 * time.Second, keepaliveTimeout: 5 * time.Second, diagnostic: sink}, nil
 }
 
 func (t *transport) signal() { close(t.changed); t.changed = make(chan struct{}) }
@@ -149,8 +156,12 @@ func (t *transport) connect() (*ssh.Client, error) {
 func (t *transport) maintain() {
 	defer t.wg.Done()
 	backoff := time.Second
+	attempt := 0
 	for t.ctx.Err() == nil {
+		attempt++
+		attemptContext, connect := diagnostic.Begin(t.ctx, t.diagnostic, "ssh_connect", "attempt", fmt.Sprint(attempt))
 		client, err := t.connect()
+		connect.End(err)
 		if err != nil {
 			if errors.Is(err, ErrHostKey) || strings.Contains(err.Error(), "ssh: unable to authenticate") {
 				t.mu.Lock()
@@ -160,6 +171,7 @@ func (t *transport) maintain() {
 				}
 				t.signal()
 				t.mu.Unlock()
+				diagnostic.Emit(t.diagnostic, "ssh_blocked", "op_id", diagnostic.OperationID(attemptContext), "error", diagnostic.Error(err), "result", "blocked")
 				return
 			}
 		} else {
@@ -173,12 +185,21 @@ func (t *transport) maintain() {
 			t.signal()
 			t.mu.Unlock()
 			backoff = time.Second
-			t.watch(client)
+			if attempt > 1 {
+				diagnostic.Emit(t.diagnostic, "ssh_recovered", "op_id", diagnostic.OperationID(attemptContext), "attempt", fmt.Sprint(attempt), "result", "ok")
+			}
+			connected := time.Now()
+			watchErr := t.watch(client, attemptContext)
+			diagnostic.Emit(t.diagnostic, "ssh_disconnected", "op_id", diagnostic.OperationID(attemptContext), "error", diagnostic.Error(watchErr), "elapsed_ms", diagnostic.Milliseconds(time.Since(connected)))
 			t.mu.Lock()
 			t.client = nil
 			t.signal()
 			t.mu.Unlock()
 		}
+		if t.ctx.Err() != nil {
+			return
+		}
+		diagnostic.Emit(t.diagnostic, "ssh_retry_scheduled", "op_id", diagnostic.OperationID(attemptContext), "delay_ms", diagnostic.Milliseconds(backoff), "result", "retry")
 		timer := time.NewTimer(backoff)
 		select {
 		case <-t.ctx.Done():
@@ -195,10 +216,11 @@ func (t *transport) maintain() {
 	}
 }
 
-func (t *transport) watch(client *ssh.Client) {
+func (t *transport) watch(client *ssh.Client, operation context.Context) error {
 	defer client.Close()
 	done := make(chan struct{})
-	go func() { client.Wait(); close(done) }()
+	var waitErr error
+	go func() { waitErr = client.Wait(); close(done) }()
 	ticker := time.NewTicker(t.keepaliveInterval)
 	defer ticker.Stop()
 	for {
@@ -206,31 +228,46 @@ func (t *transport) watch(client *ssh.Client) {
 		case <-t.ctx.Done():
 			client.Close()
 			<-done
-			return
+			return t.ctx.Err()
 		case <-done:
-			return
+			return waitErr
 		case <-ticker.C:
+			started := time.Now()
+			opID := diagnostic.OperationID(operation)
+			diagnostic.Repeat(t.diagnostic, "ssh_keepalive", "op_id", opID, "phase", "start", "elapsed_ms", "0")
 			replied := make(chan struct{})
-			go func() { client.SendRequest("keepalive@openssh.com", true, nil); close(replied) }()
+			var replyErr error
+			go func() { _, _, replyErr = client.SendRequest("keepalive@openssh.com", true, nil); close(replied) }()
+			finish := func(err error) {
+				result := "ok"
+				if err != nil {
+					result = "error"
+				}
+				diagnostic.Repeat(t.diagnostic, "ssh_keepalive", "op_id", opID, "phase", "finish", "result", result, "error", diagnostic.Error(err), "elapsed_ms", diagnostic.Milliseconds(time.Since(started)))
+			}
 			timer := time.NewTimer(t.keepaliveTimeout)
 			select {
 			case <-replied:
 				timer.Stop()
+				finish(replyErr)
 			case <-timer.C:
+				finish(context.DeadlineExceeded)
 				client.Close()
 				<-replied
 				<-done
-				return
+				return context.DeadlineExceeded
 			case <-done:
 				timer.Stop()
 				<-replied
-				return
+				finish(waitErr)
+				return waitErr
 			case <-t.ctx.Done():
 				timer.Stop()
 				client.Close()
 				<-replied
 				<-done
-				return
+				finish(t.ctx.Err())
+				return t.ctx.Err()
 			}
 		}
 	}
@@ -238,6 +275,7 @@ func (t *transport) watch(client *ssh.Client) {
 
 func (t *transport) close() {
 	t.mu.Lock()
+	wasClosed := t.closed
 	t.closed = true
 	t.cancel()
 	if t.client != nil {
@@ -246,4 +284,7 @@ func (t *transport) close() {
 	t.signal()
 	t.mu.Unlock()
 	t.wg.Wait()
+	if !wasClosed {
+		diagnostic.Emit(t.diagnostic, "ssh_closed", "result", "stopped")
+	}
 }

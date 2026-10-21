@@ -614,6 +614,7 @@ func TestControlledRuntimeAndConfigCommands(t *testing.T) {
 	}
 	control.active = &application.ActiveRuntime{
 		Source: "manual", Server: "home", EndpointID: status.Selected.EndpointID,
+		Mode: application.RuntimeModeNormal,
 		Port: 10808, XrayPath: "xray", Route: status.Route, Profile: status.Profile,
 		RuleCount: len(status.Policy.Rules), DefaultRoute: status.Policy.Default,
 		PolicyFingerprint: status.Policy.Fingerprint(),

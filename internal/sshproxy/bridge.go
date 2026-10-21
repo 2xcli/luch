@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"luch/internal/diagnostic"
 	"luch/internal/domain"
 )
 
@@ -25,15 +26,23 @@ type Bridge struct {
 	once        sync.Once
 	wg          sync.WaitGroup
 	slots       chan struct{}
+	diagnostic  diagnostic.Sink
 }
 
 func New(ctx context.Context, config domain.SSHConfig) (*Bridge, error) {
+	return NewObserved(ctx, config, nil)
+}
+
+// NewObserved observes transport lifetime only; destinations and authentication
+// material are never passed to the diagnostic sink.
+func NewObserved(ctx context.Context, config domain.SSHConfig, sink diagnostic.Sink) (*Bridge, error) {
+	sink = diagnostic.With(sink, "bridge_id", diagnostic.ID())
 	config, err := config.Normalize()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	transport, err := newTransport(ctx, config)
+	transport, err := newTransport(ctx, config, sink)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -44,7 +53,7 @@ func New(ctx context.Context, config domain.SSHConfig) (*Bridge, error) {
 		transport.close()
 		return nil, err
 	}
-	bridge := &Bridge{listener: listener, transport: transport, config: config, ctx: ctx, cancel: cancel, slots: make(chan struct{}, 128)}
+	bridge := &Bridge{listener: listener, transport: transport, config: config, ctx: ctx, cancel: cancel, slots: make(chan struct{}, 128), diagnostic: sink}
 	bridge.wg.Add(1)
 	go bridge.serve()
 	return bridge, nil
@@ -79,14 +88,20 @@ func (b *Bridge) currentTransport() *transport {
 // RetryBlocked rereads credentials/trust only on an explicit caller request.
 // The local listener is retained, so Xray need not be restarted for this retry.
 func (b *Bridge) RetryBlocked() error {
+	return b.RetryBlockedContext(context.Background())
+}
+
+func (b *Bridge) RetryBlockedContext(ctx context.Context) (returnErr error) {
 	state, _ := b.Status()
 	if state != "blocked" {
 		return nil
 	}
+	_, step := diagnostic.Begin(ctx, b.diagnostic, "ssh_retry_blocked")
+	defer func() { step.End(returnErr) }()
 	if b.ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	replacement, err := newTransport(b.ctx, b.config)
+	replacement, err := newTransport(b.ctx, b.config, b.diagnostic)
 	if err != nil {
 		return err
 	}

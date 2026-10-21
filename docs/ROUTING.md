@@ -193,9 +193,21 @@ VLESS profiles retain UDP. Any active SSH proxy exit disables UDP because SSH
 forwards TCP only. These decisions depend on policy content and protocol, never
 on a profile's name. An application may need to fall back from QUIC to TCP.
 
-TUN accepts only global proxy with an empty all-proxy profile and a supported
-VLESS endpoint. SSH TUN is rejected before helper/network operations. Route
-mutations reject an active or starting TUN. Checks reject active TUN.
+`luch start --tun` sends captured traffic through the selected VLESS server.
+Saved normal direct/proxy mode and profile rules do not apply to TUN and do not
+block its startup, reload or server selection. They are preserved for the next
+normal start. The loopback HTTP/SOCKS listener remains available in TUN mode.
+Status labels these dormant settings as `Normal route` and `Normal profile`.
+SSH TUN is rejected before helper/network operations. Route mutations reject
+an active or starting TUN. Checks reject active TUN.
+
+After activation, Luch verifies the owned interface/routes and performs a bounded
+HTTPS check through the loopback proxy. A timeout of this external check leaves
+a live, structurally verified TUN running with a warning and `degraded` health.
+Status and logs retain that startup result; it is not continuous health
+monitoring or proof of usable traffic. Xray exit, cancellation, invalid owned
+network state and other startup failures still clean up or roll back. A dead
+upstream remains unusable; Luch never switches traffic to direct automatically.
 
 ## Migration And Recovery
 

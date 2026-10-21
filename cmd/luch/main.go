@@ -81,6 +81,7 @@ func buildProgram() (*program, error) {
 		settings,
 	)
 	control := background.NewController(paths, service, os.Stdout, os.Stderr)
+	control.SetVersion(buildVersion())
 	return &program{
 		app:     cli.NewControlledTerminal(service, control, os.Stdin, os.Stdout, os.Stderr, buildVersion()),
 		control: control,

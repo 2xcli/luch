@@ -286,15 +286,44 @@ func (s *Service) RuntimeTarget() (RuntimeTarget, error) {
 }
 
 func (s *Service) RuntimeTargetContext(ctx context.Context) (RuntimeTarget, error) {
-	settings, err := s.Settings()
+	return s.RuntimeTargetForMode(ctx, RuntimeModeNormal)
+}
+
+// SettingsForMode resolves only settings used by the requested capture mode.
+// TUN has one proxy exit; saved normal routing remains dormant and unmodified.
+func (s *Service) SettingsForMode(mode RuntimeMode) (Settings, error) {
+	if !mode.Valid() {
+		return Settings{}, errors.New("unsupported runtime mode")
+	}
+	if mode == RuntimeModeNormal {
+		return s.Settings()
+	}
+	settings, err := s.BaseSettings()
+	if err != nil {
+		return Settings{}, err
+	}
+	settings.Route, settings.Profile, settings.Policy = domain.RouteProxy, "", nil
+	return settings, nil
+}
+
+func (s *Service) RuntimeTargetForMode(ctx context.Context, mode RuntimeMode) (RuntimeTarget, error) {
+	settings, err := s.SettingsForMode(mode)
 	if err != nil {
 		return RuntimeTarget{}, err
 	}
-	return s.targetWithSettings(ctx, settings)
+	target, err := s.targetWithSettings(ctx, settings)
+	if err == nil && mode == RuntimeModeTUN {
+		err = target.ValidateTUN()
+	}
+	return target, err
 }
 
-func (s *Service) RuntimeTargetExpected(expectedEndpointID string) (RuntimeTarget, error) {
-	target, err := s.RuntimeTarget()
+func (s *Service) RuntimeTargetExpected(expectedEndpointID string, modes ...RuntimeMode) (RuntimeTarget, error) {
+	mode := RuntimeModeNormal
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
+	target, err := s.RuntimeTargetForMode(context.Background(), mode)
 	if err != nil {
 		return RuntimeTarget{}, err
 	}

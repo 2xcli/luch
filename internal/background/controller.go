@@ -34,7 +34,11 @@ type Controller struct {
 	out      io.Writer
 	errOut   io.Writer
 	observer tunResidueObserver
+	version  string
 }
+
+// SetVersion supplies the same build identity displayed by the CLI.
+func (c *Controller) SetVersion(version string) { c.version = version }
 
 type tunResidueObserver interface {
 	Observe(context.Context, *tun.RecoveryEvidence) (tun.ResidueObservation, error)
@@ -188,7 +192,17 @@ func (c *Controller) Reload() (application.ActiveRuntime, error) {
 }
 
 func (c *Controller) ApplySelection(expectedEndpointID string) (*application.ActiveRuntime, error) {
-	target, err := c.service.RuntimeTargetExpected(expectedEndpointID)
+	active, err := c.Active()
+	if err != nil {
+		return nil, err
+	}
+	if active == nil {
+		return nil, errors.New("Luch stopped before the selected server could be applied")
+	}
+	if active.LegacyRouting {
+		return nil, errors.New("running Luch uses an older control protocol; explicitly stop it and start the new binary before applying")
+	}
+	target, err := c.service.RuntimeTargetExpected(expectedEndpointID, active.Mode)
 	if err != nil {
 		return nil, err
 	}
@@ -301,6 +315,8 @@ func (c *Controller) newManager(runtime *xray.Runtime, foreground bool, mode app
 	return &manager{
 		service: c.service, runtime: runtime, paths: c.paths,
 		log: c.log(), output: c.out, foreground: foreground, mode: mode,
+		version:          c.version,
+		networkSnapshot:  readNetworkSnapshot,
 		tunBackend:       tun.NewBackend(tun.NewClient()),
 		recovery:         storageTUNRecovery{store: storage.NewTUNRecoveryStore(c.paths.TUNRecoveryFile)},
 		verifyTUNTraffic: runtime.VerifyProxyHTTPS,

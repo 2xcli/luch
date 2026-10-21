@@ -137,7 +137,7 @@ func (s *Service) ValidateConfiguration() error {
 	return err
 }
 
-// BaseSettings excludes file-backed routing from independent checks/inspection.
+// BaseSettings excludes file-backed normal routing from checks, inspection and TUN.
 func (s *Service) BaseSettings() (Settings, error) {
 	if store, ok := s.settings.(interface{ BaseSettings() (Settings, error) }); ok {
 		return store.BaseSettings()

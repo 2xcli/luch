@@ -3,6 +3,7 @@ package sshproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"luch/internal/diagnostic"
 	"luch/internal/testutil/sshserver"
 )
 
 func TestTransportLazyReuseReconnectAndDestinationIsolation(t *testing.T) {
+	var events []diagnostic.Event
+	recorder := diagnostic.NewRecorder(func(event diagnostic.Event) error { events = append(events, event); return nil })
+	defer recorder.Close(time.Second)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "through-ssh") }))
 	defer receiver.Close()
 	server := sshserver.Start(t, func(address string) (string, error) {
@@ -26,7 +31,7 @@ func TestTransportLazyReuseReconnectAndDestinationIsolation(t *testing.T) {
 		}
 		return receiver.Listener.Addr().String(), nil
 	})
-	transport, err := newTransport(context.Background(), server.Config)
+	transport, err := newTransport(context.Background(), server.Config, recorder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +83,18 @@ func TestTransportLazyReuseReconnectAndDestinationIsolation(t *testing.T) {
 	if server.Accepted.Load() != before {
 		t.Fatal("reconnected after stop")
 	}
+	recorder.Close(time.Second)
+	logs := fmt.Sprint(events)
+	for _, evidence := range []string{"ssh_connect", "ssh_disconnected", "ssh_retry_scheduled", "delay_ms 1000", "ssh_recovered", "transport_id", "op_id", "elapsed_ms"} {
+		if !strings.Contains(logs, evidence) {
+			t.Fatal("missing transport evidence", evidence)
+		}
+	}
+	for _, private := range []string{"remote-only.test", "denied.test", server.Config.Password, server.Config.HostKey, server.Config.User} {
+		if private != "" && strings.Contains(logs, private) {
+			t.Fatal("SSH private data in diagnostics", private)
+		}
+	}
 }
 
 func TestAuthenticationAndHostKeyFailuresDoNotRetry(t *testing.T) {
@@ -85,6 +102,9 @@ func TestAuthenticationAndHostKeyFailuresDoNotRetry(t *testing.T) {
 	other := sshserver.Start(t, nil)
 	for _, kind := range []string{"password", "host-key"} {
 		t.Run(kind, func(t *testing.T) {
+			var events []diagnostic.Event
+			recorder := diagnostic.NewRecorder(func(event diagnostic.Event) error { events = append(events, event); return nil })
+			defer recorder.Close(time.Second)
 			config := server.Config
 			want := ErrAuthentication
 			if kind == "password" {
@@ -93,7 +113,7 @@ func TestAuthenticationAndHostKeyFailuresDoNotRetry(t *testing.T) {
 				config.HostKey = other.Config.HostKey
 				want = ErrHostKey
 			}
-			transport, err := newTransport(context.Background(), config)
+			transport, err := newTransport(context.Background(), config, recorder)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -107,6 +127,16 @@ func TestAuthenticationAndHostKeyFailuresDoNotRetry(t *testing.T) {
 			time.Sleep(1100 * time.Millisecond)
 			if server.Accepted.Load() != count {
 				t.Fatal("retried permanent failure")
+			}
+			transport.close()
+			recorder.Close(time.Second)
+			logs := fmt.Sprint(events)
+			category := "authentication"
+			if kind == "host-key" {
+				category = "host_key"
+			}
+			if !strings.Contains(logs, "ssh_blocked") || !strings.Contains(logs, category) || strings.Contains(logs, "wrong-secret") {
+				t.Fatal("missing safe blocked observation", logs)
 			}
 		})
 	}
@@ -162,10 +192,13 @@ func mustPort(t *testing.T, value string) int {
 func TestKeepaliveDistinguishesIdleFromUnresponsive(t *testing.T) {
 	for _, unresponsive := range []bool{false, true} {
 		t.Run(map[bool]string{false: "idle", true: "unresponsive"}[unresponsive], func(t *testing.T) {
+			var events []diagnostic.Event
+			recorder := diagnostic.NewRecorder(func(event diagnostic.Event) error { events = append(events, event); return nil })
+			defer recorder.Close(time.Second)
 			receiver := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 			defer receiver.Close()
 			server := sshserver.StartWithOptions(t, nil, sshserver.Options{IgnoreKeepalive: unresponsive})
-			transport, err := newTransport(context.Background(), server.Config)
+			transport, err := newTransport(context.Background(), server.Config, recorder)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -192,6 +225,18 @@ func TestKeepaliveDistinguishesIdleFromUnresponsive(t *testing.T) {
 				if server.Authenticated.Load() != 1 {
 					t.Fatal("quiet healthy connection was reconnected")
 				}
+			}
+			transport.close()
+			recorder.Close(time.Second)
+			logs := fmt.Sprint(events)
+			if !strings.Contains(logs, "ssh_keepalive") || !strings.Contains(logs, "phase start") || !strings.Contains(logs, "phase finish") {
+				t.Fatal("keepalive chain absent", logs)
+			}
+			if unresponsive && (!strings.Contains(logs, "error timeout") || !strings.Contains(logs, "ssh_recovered")) {
+				t.Fatal("unresponsive peer/recovery unobserved", logs)
+			}
+			if !unresponsive && (!strings.Contains(logs, "result ok") || strings.Contains(logs, "error timeout")) {
+				t.Fatal("healthy idle peer misreported", logs)
 			}
 		})
 	}

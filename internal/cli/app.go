@@ -268,21 +268,34 @@ func (a *App) use(sourceName string, number int) error {
 		}
 		return applyErr
 	}
-	return nil
+	return a.printTUNWarning(result.Active)
 }
 
 func (a *App) status() (retErr error) {
 	configured, settingsErr := a.service.Status()
-	if settingsErr != nil {
-		if configured.ProxyAddress == "" {
-			return settingsErr
+	var active *application.ActiveRuntime
+	var err error
+	if configured.ProxyAddress == "" && settingsErr != nil {
+		return settingsErr
+	}
+	if a.control != nil {
+		active, err = a.control.Active()
+		if err != nil {
+			_, writeErr := fmt.Fprintf(a.out, "Luch: unknown\nConfigured route: %s\n", configured.Route)
+			return errors.Join(err, writeErr, settingsErr)
 		}
-		defer func() { retErr = errors.Join(retErr, settingsErr) }()
-		if _, err := fmt.Fprintf(a.out, "Routing error: %v\n", settingsErr); err != nil {
+	}
+	if settingsErr != nil {
+		label := "Routing error"
+		if active != nil && active.Mode == application.RuntimeModeTUN {
+			label = "Normal routing error"
+		} else {
+			defer func() { retErr = errors.Join(retErr, settingsErr) }()
+		}
+		if _, err := fmt.Fprintf(a.out, "%s: %v\n", label, settingsErr); err != nil {
 			return err
 		}
 	}
-	var err error
 	selected := "none"
 	if configured.Selected != nil {
 		selected = fmt.Sprintf("[%s] %s", configured.Selected.Source, configured.Selected.Name)
@@ -298,11 +311,6 @@ func (a *App) status() (retErr error) {
 		}
 		_, err = fmt.Fprintf(a.out, "Selected: %s\nListen: %s\n", selected, configured.ProxyAddress)
 		return err
-	}
-	active, err := a.control.Active()
-	if err != nil {
-		_, writeErr := fmt.Fprintf(a.out, "Luch: unknown\nConfigured route: %s\n", configured.Route)
-		return errors.Join(err, writeErr)
 	}
 	settings := application.Settings{Route: configured.Route, Policy: configured.Policy, Profile: configured.Profile}
 	if active == nil {
@@ -386,6 +394,16 @@ func (a *App) printStatusRouteSummary(settings application.Settings, active *app
 	if active.LegacyRouting {
 		_, err := fmt.Fprintf(a.out, "Route: unknown (older manager)\nPending route: %s (upgrade required)\n", configured)
 		return err
+	}
+	if active.Mode == application.RuntimeModeTUN {
+		if _, err := fmt.Fprintf(a.out, "Route: proxy (all TUN traffic)\nNormal route: %s\n", configured); err != nil {
+			return err
+		}
+		if settings.Profile != "" {
+			_, err := fmt.Fprintf(a.out, "Normal profile: %s\n", configuredProfileSummary(settings))
+			return err
+		}
+		return nil
 	}
 	current := active.Route.Effective()
 	if _, err := fmt.Fprintf(a.out, "Route: %s\n", current); err != nil {
@@ -546,7 +564,19 @@ func (a *App) start(mode application.RuntimeMode) error {
 			return err
 		}
 	}
-	return nil
+	return a.printTUNWarning(&active)
+}
+
+func (a *App) printTUNWarning(active *application.ActiveRuntime) error {
+	if active == nil || active.Mode != application.RuntimeModeTUN || active.Health != application.RuntimeHealthDegraded {
+		return nil
+	}
+	message := "TUN is running with degraded health; inspect luch status and luch logs."
+	if active.IPv4Routing != application.RoutingFailed && active.IPv6Routing != application.RoutingFailed {
+		message = "Startup HTTPS check timed out; TUN remains running. See luch logs."
+	}
+	_, err := fmt.Fprintln(a.errOut, message)
+	return err
 }
 
 func (a *App) tunStatus(configured application.Status, selected string, active *application.ActiveRuntime) error {
@@ -564,6 +594,12 @@ func (a *App) tunStatus(configured application.Status, selected string, active *
 	}
 	if _, err := fmt.Fprintf(a.out, "Health: %s\n", active.Health); err != nil {
 		return err
+	}
+	if active.Health == application.RuntimeHealthDegraded &&
+		active.IPv4Routing != application.RoutingFailed && active.IPv6Routing != application.RoutingFailed {
+		if _, err := fmt.Fprintln(a.out, "Startup HTTPS check: timed out; TUN remains running (see luch logs)"); err != nil {
+			return err
+		}
 	}
 	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
 	serverMatches := configured.Selected != nil &&
@@ -613,14 +649,24 @@ func (a *App) stop() error {
 }
 
 func (a *App) reload() error {
-	if err := a.runtimeCredentials(application.RuntimeModeNormal, "", 0); err != nil {
-		return err
-	}
 	if a.control == nil {
 		return errors.New("background runtime control is not configured")
 	}
-	_, err := a.control.Reload()
-	return err
+	active, err := a.control.Active()
+	if err != nil {
+		return err
+	}
+	if active == nil {
+		return errors.New("Luch is not running")
+	}
+	if err := a.runtimeCredentials(active.Mode, "", 0); err != nil {
+		return err
+	}
+	result, err := a.control.Reload()
+	if err != nil {
+		return err
+	}
+	return a.printTUNWarning(&result)
 }
 
 func (a *App) logs() error {
