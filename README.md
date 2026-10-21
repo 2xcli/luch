@@ -191,9 +191,10 @@ See [routing configuration and migration](docs/ROUTING.md) for complete examples
 
 ## TUN mode
 
-TUN is explicit and background-only. It requires VLESS, global `proxy` mode
-and an empty all-proxy profile. SSH TUN and destination rules in TUN are
-rejected before helper/network operations:
+TUN is explicit and background-only. It sends captured traffic through the
+selected VLESS server. Saved normal direct/proxy mode and profile rules do not
+block TUN or apply to it; they are preserved for normal mode. SSH TUN is rejected
+before helper/network operations:
 
 ```sh
 luch start --tun
@@ -209,12 +210,17 @@ For a domain-form VLESS server, Luch resolves the server before route
 activation, keeps the hostname for TLS/REALITY and transport identity, and pins
 the bounded answer only inside the generated TUN Xray configuration. This
 prevents the proxy's bootstrap lookup from entering its own TUN. After route
-activation, TUN start also requires one bounded HTTPS request through the
-retained loopback proxy before it reports success.
+activation, Luch performs a bounded HTTPS check through the retained loopback
+proxy. A timeout leaves a live TUN with verified owned routes running, prints a
+warning and reports `degraded` health. Xray exit, cancellation, broken routes
+and other startup failures still trigger cleanup or rollback. The HTTPS check
+is not continuous health monitoring or proof of game connectivity; its startup
+result remains visible in status and logs until a new successful transaction.
 
 While TUN is active, `luch status` reports:
 
 - runtime mode and health;
+- saved normal route/profile separately from the all-proxy TUN route;
 - active and selected server state;
 - the `luch0` interface;
 - verified IPv4 and IPv6 TUN routes in the main table;

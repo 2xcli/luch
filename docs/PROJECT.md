@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-09-10
+Last updated: 2026-10-21
 
 ## Status And Authority
 
@@ -104,8 +104,10 @@ The main experience is:
   profiles. Direct ignores the selected profile and uses Freedom; proxy applies
   that profile, including an all-direct, all-proxy or destination-split policy.
   Missing routing preserves all-proxy behavior. Profile/rule names are metadata.
-  TUN accepts only global proxy, an empty all-proxy policy and VLESS; SSH TUN is
-  rejected before helper work. No regional policy or automatic fallback is enabled.
+  TUN always proxies captured traffic through the selected VLESS endpoint,
+  independently of saved normal mode/profile. It preserves those settings for
+  normal use; SSH TUN is rejected before helper work. No regional policy or
+  automatic fallback is enabled.
 - SSH uses password or an existing private key, explicit host-key trust and
   optional saved secrets. It needs no external ssh process, agent or service.
   The manager owns SSH lifetime independently of mode/profile names. Network
@@ -204,10 +206,10 @@ Direct requires Xray but no selected endpoint. It preserves the saved server,
 and `use` while direct changes selection without restarting solely for that
 unused endpoint. Normal direct follows host routing, including other VPNs;
 it does not force physical-interface bypass. Starting or active Luch TUN rejects
-route commands before saving; TUN startup/reload rejects direct before new
-helper/network operations. Checks continue testing their requested VLESS servers
-through isolated batch outbounds, independently of normal routing. SSH checks
-use their own transports and preserve the same independence.
+route commands before saving. TUN startup/reload uses an all-proxy target and
+preserves dormant normal direct/profile settings. Checks continue testing their
+requested VLESS servers through isolated batch outbounds, independently of normal
+routing. SSH checks use their own transports and preserve the same independence.
 
 Ordinary builds now derive `dev-<revision>[-dirty]` from embedded Go metadata,
 with `unknown` when unavailable. An explicitly injected build version wins.
@@ -369,6 +371,16 @@ restores the previous target after a candidate failure, and terminates the
 manager after best-effort verified cleanup if both candidate and restoration
 fail. Status reports network-interface or usable-family changes as degraded
 and requires manual reload rather than mutating routes automatically.
+
+After route activation, startup performs a bounded HTTPS check through the
+retained loopback proxy. A typed external timeout leaves a live TUN with verified
+owned interface/routes running, warns the owner and reports degraded health.
+Cancellation, core exit, invalid network state and other startup failures retain
+cleanup/rollback. Status and no-op reload preserve the startup warning; a new
+successful transaction clears it. This check does not directly prove captured
+TUN traffic, continuous connectivity or game stability. The owner approved this
+behavior and normal-profile independence on 2026-10-21; document 18 records the
+implementation and isolated verification.
 
 `luch check` never uses the configured proxy port, main runtime files, or main
 runtime lock. The collector holds a separate shared mode guard for the whole
@@ -655,6 +667,8 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Supervisor-neutral foreground model approved.
 - [x] Detached per-user background manager and private control model approved and implemented.
 - [x] Explicit `luch start --tun` target architecture approved.
+- [x] TUN preserves dormant normal routing settings and retains a live verified
+  runtime with degraded health after a startup HTTPS timeout.
 - [x] Separate short-lived `luch-tun-helper` artifact and exact privilege boundary approved.
 - [x] First TUN routing, IP-family, LAN, DNS, fail-open, dependency, and platform policies approved.
 - [x] TUN implementation stages and the current-host controlled namespace
