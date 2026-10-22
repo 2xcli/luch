@@ -868,13 +868,78 @@ func TestControlledStatusShowsConfiguredSelectionAndXrayDifferences(t *testing.T
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
-		"Server: [manual] old",
-		"Pending server: [manual] new (reload required)",
+		"Server: [manual] new\n",
+		"Active server: [manual] old (reload required)",
 		"Active Xray: /old/xray",
 		"Pending Xray: xray (reload required)",
 	} {
 		if !strings.Contains(out.String(), expected) {
 			t.Fatalf("status missing %q: %q", expected, out.String())
+		}
+	}
+
+	// A saved choice remains visible across capture modes and dormant policies;
+	// only a real different active proxy endpoint calls for a reload warning.
+	control.stoppedTUN.Kind = application.TUNResidueNone
+	for _, scenario := range []struct {
+		name       string
+		active     *application.ActiveRuntime
+		wantActive bool
+	}{
+		{name: "stopped"},
+		{name: "direct", active: &application.ActiveRuntime{Route: domain.RouteDirect}},
+		{name: "profile without proxy", active: &application.ActiveRuntime{Route: domain.RouteProxy}},
+		{name: "TUN rollback", wantActive: true, active: &application.ActiveRuntime{
+			Mode: application.RuntimeModeTUN, Route: domain.RouteProxy,
+			Source: "manual", Server: "old", EndpointID: "old-id",
+			Health: application.RuntimeHealthReady, TUNInterface: "luch0",
+			IPv4Routing: application.RoutingReady, IPv6Routing: application.RoutingUnavailable,
+			DNSPolicy: application.DNSPolicyUnchangedSystem,
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			control.active = scenario.active
+			if control.active != nil {
+				control.active.Port, control.active.XrayPath = 10808, "xray"
+			}
+			out.Reset()
+			if err := app.Run([]string{"status"}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "Server: [manual] new\n") ||
+				strings.Contains(out.String(), "Selected:") || strings.Contains(out.String(), "not in use") ||
+				strings.Contains(out.String(), "Pending server:") {
+				t.Fatalf("unstable server selection: %q", out.String())
+			}
+			if strings.Contains(out.String(), "Active server:") != scenario.wantActive {
+				t.Fatalf("incorrect active difference: %q", out.String())
+			}
+		})
+	}
+
+	// Removing a saved selection must not conceal the manager's old endpoint.
+	if err := store.Update(func(catalog *domain.Catalog) error {
+		catalog.Selected = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, active := range []*application.ActiveRuntime{
+		{Route: domain.RouteProxy, Source: "manual", Server: "old", EndpointID: "old-id", Port: 10808, XrayPath: "xray"},
+		{Route: domain.RouteDirect, Port: 10808, XrayPath: "xray"},
+		nil,
+	} {
+		control.active = active
+		out.Reset()
+		if err := app.Run([]string{"status"}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "Server: none\n") {
+			t.Fatalf("missing selection not shown: %q", out.String())
+		}
+		wantActive := active != nil && active.EndpointID != ""
+		if strings.Contains(out.String(), "Active server: [manual] old (reload required)") != wantActive {
+			t.Fatalf("removed selection hid active endpoint: %q", out.String())
 		}
 	}
 }

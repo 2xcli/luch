@@ -26,6 +26,14 @@ Mode, profile names and server selection are separate. A profile named `direct`
 or `proxy` has no special behavior. SSH receives forwarding requests and knows
 nothing about profile names or rules.
 
+`luch status` keeps these facts separate: `Luch` is the local process state,
+`Route` is the active routing mode, and `Server` is the saved server selected
+for proxy actions. Direct mode keeps that server visible; it does not send
+traffic through it. `Server: none` means no server is selected. `running` alone
+does not establish remote connectivity. If the active proxy endpoint differs
+from selection after an unapplied change, status adds `Active server` with a
+reload instruction. A matching selection is shown only once.
+
 ## First Profile: .ru Direct, Everything Else Proxy
 
 With an older running manager, such as v0.3.0, choose a suitable time to stop it
@@ -94,6 +102,101 @@ luch config validate
 luch reload
 ```
 
+## Domains, Zones, IPs And Networks
+
+Create a profile and find its editable file:
+
+```sh
+luch route add custom
+luch route path custom
+```
+
+If Luch requests migration, first run `luch config migrate` as described above.
+Replace the printed file's contents with the following JSON. It sends the
+specified destinations directly and everything else through the selected server.
+Replace the example names and addresses with the destinations you need.
+
+```json
+{
+  "default": "proxy",
+  "rules": [
+    {
+      "name": "exact-domain",
+      "match": {"domains": ["example.com"]},
+      "action": "direct"
+    },
+    {
+      "name": "domains-and-zones",
+      "match": {"domain_suffixes": ["example.org", "ru", "su", "xn--p1ai"]},
+      "action": "direct"
+    },
+    {
+      "name": "individual-ips",
+      "match": {"ips": ["203.0.113.10", "2001:db8::10"]},
+      "action": "direct"
+    },
+    {
+      "name": "local-networks",
+      "match": {"cidrs": ["192.168.0.0/16", "fd00::/8"]},
+      "action": "direct"
+    }
+  ]
+}
+```
+
+| Destination supplied by the application | Result in this example |
+| --- | --- |
+| `example.com` | Direct: exact domain |
+| `api.example.com` | Proxy: no matching rule |
+| `example.org` or `api.example.org` | Direct: domain suffix |
+| `example.ru`, `example.su`, or a `.рф` name in ASCII form | Direct: domain zone |
+| `203.0.113.10` or `2001:db8::10` | Direct: individual IP |
+| `192.168.1.20` or `fd00::20` | Direct: network prefix |
+| Any other unmatched destination | Proxy: default action |
+
+`xn--p1ai` is the ASCII spelling of `.рф`. Zone rules describe domain names,
+not all services or IPs in a country. A rule has exactly one matcher kind;
+use separate rules for domains and IPs. Put a specific exception before a
+broader matching rule because the first match wins.
+
+Validate, select the profile and enable it:
+
+```sh
+luch config validate
+luch route profile custom
+luch route proxy
+luch status
+```
+
+If Luch is stopped, these commands save settings; run `luch start` when ready.
+For later edits to the selected file, run `luch config validate`, then
+`luch reload`. Domain rules need HTTP proxying or SOCKS with remote DNS
+(`socks5h`). An IP/CIDR rule does not match a hostname merely because that
+hostname resolves into its range; see Matching And DNS below.
+
+## Proxy Only Specified Destinations
+
+For the inverse policy, use this complete file in place of the previous one:
+
+```json
+{
+  "default": "direct",
+  "rules": [
+    {
+      "name": "proxy-domain",
+      "match": {"domain_suffixes": ["example.org"]},
+      "action": "proxy"
+    }
+  ]
+}
+```
+
+This proxies `example.org` and all of its subdomains. Every unmatched
+destination goes direct. Use the same validation, selection and application
+commands above. Keep global mode `proxy`: global `direct` bypasses all profile
+rules, including this proxy exception. To proxy an individual IP or network,
+add an `ips` or `cidrs` rule with `action: proxy` before any broader exception.
+
 ## Files And Commands
 
 Profiles live beside config.json in `~/.config/luch/routes/NAME.json`, or
@@ -128,7 +231,7 @@ existing `port`, `xray_path` and `check_url` settings:
 | `luch route remove NAME` | Delete a profile that is neither selected nor applied |
 | `luch config validate` | Validate main config and every profile file |
 | `luch config migrate` | Explicitly migrate inline settings to profile files |
-| `luch route --help` | Show complete offline instructions and a rule example |
+| `luch route --help` | Show offline setup, domain/zone/IP/network and proxy-only examples |
 
 `route profile` marks the selected name with `*`. Valid rows show rule count and
 unmatched action; invalid rows show an error and path. Validity checks JSON and
@@ -267,3 +370,5 @@ upgrade them by stopping and starting the new binary when ready.
 - [x] Migration preserves prior behavior and dormant rules with a private backup.
 - [x] TCP/HTTP ordering and explicit mixed-policy UDP rejection tested in Xray.
 - [x] DNS visibility, TUN exclusion, recovery and independent checks documented.
+- [x] Complete domain/zone/IP/network and proxy-only recipes explain creation and application.
+- [x] Status keeps server selection separate from routing and exceptional active differences.

@@ -161,8 +161,64 @@ Example file: .ru domains and their subdomains directly, everything else proxied
 Each rule has one matcher: domains (exact), domain_suffixes (domain/subdomains),
 ips (literal IPs), or cidrs (networks). Use "ru", not "*.ru" or a URL.
 The example covers .ru only, not country IP ranges, .su or .xn--p1ai (.рф).
+
+Example file: exact domain, domain/subdomains, zones, individual IPs and networks
+directly; everything else proxied. Replace example names/addresses as needed:
+{
+  "default": "proxy",
+  "rules": [
+    {
+      "name": "exact-domain",
+      "match": {"domains": ["example.com"]},
+      "action": "direct"
+    },
+    {
+      "name": "domains-and-zones",
+      "match": {"domain_suffixes": ["example.org", "ru", "su", "xn--p1ai"]},
+      "action": "direct"
+    },
+    {
+      "name": "individual-ips",
+      "match": {"ips": ["203.0.113.10", "2001:db8::10"]},
+      "action": "direct"
+    },
+    {
+      "name": "local-networks",
+      "match": {"cidrs": ["192.168.0.0/16", "fd00::/8"]},
+      "action": "direct"
+    }
+  ]
+}
+
+domains matches example.com only; api.example.com follows the default.
+domain_suffixes matches example.org and api.example.org, and the listed zones.
+xn--p1ai is the ASCII spelling of .рф. Use domain suffixes, not country categories.
+
+Example file: proxy only example.org and its subdomains; everything else direct:
+{
+  "default": "direct",
+  "rules": [
+    {
+      "name": "proxy-domain",
+      "match": {"domain_suffixes": ["example.org"]},
+      "action": "proxy"
+    }
+  ]
+}
+
+For either example: run luch route add custom, then luch route path custom.
+Replace that file's contents with the chosen JSON, then run:
+  luch config validate
+  luch route profile custom
+  luch route proxy
+  luch status
+Global proxy must stay enabled even when the file's default is direct.
+If Luch is stopped, start it with luch start when ready. After later edits,
+validate and run luch reload. Templates never include these rules automatically.
+
 Domain rules need a hostname from the application: use HTTP proxy or SOCKS5
 with remote DNS (socks5h). A literal IP follows the matching IP rule or default.
+IP/CIDR rules do not resolve hostnames to look for a match.
 Profiles allow 256 rules, 64 values per rule and 2048 values total; each file
 is bounded to 64 KiB. Names use 1-32 ASCII letters/digits, '_' or '-', beginning
 with a letter/digit. JSON comments, unknown fields and duplicate keys are errors.

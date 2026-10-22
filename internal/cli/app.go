@@ -282,6 +282,9 @@ func (a *App) status() (retErr error) {
 		active, err = a.control.Active()
 		if err != nil {
 			_, writeErr := fmt.Fprintf(a.out, "Luch: unknown\nConfigured route: %s\n", configured.Route)
+			if writeErr == nil {
+				writeErr = a.printServerStatus(configured, nil)
+			}
 			return errors.Join(err, writeErr, settingsErr)
 		}
 	}
@@ -296,10 +299,6 @@ func (a *App) status() (retErr error) {
 			return err
 		}
 	}
-	selected := "none"
-	if configured.Selected != nil {
-		selected = fmt.Sprintf("[%s] %s", configured.Selected.Source, configured.Selected.Name)
-	}
 	if a.control == nil {
 		if _, err = fmt.Fprintf(a.out, "Route: %s\n", configured.Route); err != nil {
 			return err
@@ -309,7 +308,10 @@ func (a *App) status() (retErr error) {
 				return err
 			}
 		}
-		_, err = fmt.Fprintf(a.out, "Selected: %s\nListen: %s\n", selected, configured.ProxyAddress)
+		if err := a.printServerStatus(configured, nil); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(a.out, "Listen: %s\n", configured.ProxyAddress)
 		return err
 	}
 	settings := application.Settings{Route: configured.Route, Policy: configured.Policy, Profile: configured.Profile}
@@ -320,7 +322,10 @@ func (a *App) status() (retErr error) {
 		if err := a.printStatusRouteSummary(settings, nil); err != nil {
 			return err
 		}
-		if _, err = fmt.Fprintf(a.out, "Selected: %s\nListen: %s (on start)\n", selected, configured.ProxyAddress); err != nil {
+		if err := a.printServerStatus(configured, nil); err != nil {
+			return err
+		}
+		if _, err = fmt.Fprintf(a.out, "Listen: %s (on start)\n", configured.ProxyAddress); err != nil {
 			return err
 		}
 		residue, err := a.control.StoppedTUNStatus()
@@ -341,33 +346,9 @@ func (a *App) status() (retErr error) {
 		return err
 	}
 	if active.Mode == application.RuntimeModeTUN {
-		return a.tunStatus(configured, selected, active)
+		return a.tunStatus(configured, active)
 	}
-	if active.Route == domain.RouteDirect || active.Route == domain.RouteProxy && active.EndpointID == "" {
-		reason := "direct route"
-		if active.Route == domain.RouteProxy {
-			reason = "profile has no proxy exit"
-		}
-		if _, err := fmt.Fprintf(a.out, "Server: none (%s)\nSelected: %s (not in use)\n", reason, selected); err != nil {
-			return err
-		}
-		if err := a.printListenerStatus(configured.ProxyAddress, active.Port); err != nil {
-			return err
-		}
-		if err := a.printXrayDifference(configured.XrayPath, active.XrayPath); err != nil {
-			return err
-		}
-		return a.printSSHStatus(active)
-	}
-	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
-	serverMatches := configured.Selected != nil &&
-		configured.Selected.Source == active.Source &&
-		configured.Selected.EndpointID == active.EndpointID
-	if serverMatches {
-		if _, err = fmt.Fprintf(a.out, "Server: %s\n", activeServer); err != nil {
-			return err
-		}
-	} else if _, err = fmt.Fprintf(a.out, "Server: %s\nPending server: %s (reload required)\n", activeServer, selected); err != nil {
+	if err := a.printServerStatus(configured, active); err != nil {
 		return err
 	}
 	if err := a.printListenerStatus(configured.ProxyAddress, active.Port); err != nil {
@@ -377,6 +358,25 @@ func (a *App) status() (retErr error) {
 		return err
 	}
 	return a.printSSHStatus(active)
+}
+
+func (a *App) printServerStatus(configured application.Status, active *application.ActiveRuntime) error {
+	selected := "none"
+	if configured.Selected != nil {
+		selected = fmt.Sprintf("[%s] %s", configured.Selected.Source, configured.Selected.Name)
+	}
+	if _, err := fmt.Fprintf(a.out, "Server: %s\n", selected); err != nil {
+		return err
+	}
+	if active == nil || active.EndpointID == "" || active.Route == domain.RouteDirect {
+		return nil
+	}
+	if configured.Selected != nil && configured.Selected.Source == active.Source &&
+		configured.Selected.EndpointID == active.EndpointID {
+		return nil
+	}
+	_, err := fmt.Fprintf(a.out, "Active server: [%s] %s (reload required)\n", active.Source, active.Server)
+	return err
 }
 
 func (a *App) printStatusRouteSummary(settings application.Settings, active *application.ActiveRuntime) error {
@@ -579,7 +579,7 @@ func (a *App) printTUNWarning(active *application.ActiveRuntime) error {
 	return err
 }
 
-func (a *App) tunStatus(configured application.Status, selected string, active *application.ActiveRuntime) error {
+func (a *App) tunStatus(configured application.Status, active *application.ActiveRuntime) error {
 	dns, err := formatDNSPolicy(active.DNSPolicy)
 	if err != nil {
 		return err
@@ -601,15 +601,7 @@ func (a *App) tunStatus(configured application.Status, selected string, active *
 			return err
 		}
 	}
-	activeServer := fmt.Sprintf("[%s] %s", active.Source, active.Server)
-	serverMatches := configured.Selected != nil &&
-		configured.Selected.Source == active.Source &&
-		configured.Selected.EndpointID == active.EndpointID
-	if serverMatches {
-		if _, err := fmt.Fprintf(a.out, "Server: %s\n", activeServer); err != nil {
-			return err
-		}
-	} else if _, err := fmt.Fprintf(a.out, "Server: %s\nPending server: %s (reload required)\n", activeServer, selected); err != nil {
+	if err := a.printServerStatus(configured, active); err != nil {
 		return err
 	}
 	if err := a.printListenerStatus(configured.ProxyAddress, active.Port); err != nil {
@@ -941,7 +933,7 @@ Available commands:
   luch list                 list sources and endpoint counts
   luch list SOURCE          list endpoints from one source
   luch use SOURCE NUMBER    select an endpoint
-  luch status               show effective proxy settings and selection
+  luch status               show runtime, routing and selected server
   luch start                start Luch in the background
   luch start --tun          start explicit TUN mode in the background
   luch stop                 stop the running Luch manager
@@ -952,7 +944,7 @@ Available commands:
   luch route add NAME       create an editable profile template, never overwrite
   luch route path [NAME]    print the profile file path (default: selected)
   luch route remove NAME    delete an unused profile file
-  luch route --help         routing instructions and a complete .ru example
+  luch route --help         setup and examples for domains, zones, IPs and networks
   luch logs                 show bounded lifecycle diagnostics
   luch check                test the selected server through Xray and HTTPS
   luch check SOURCE         test every server in a source

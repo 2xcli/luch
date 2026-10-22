@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -223,6 +224,30 @@ func TestRouteHelpNeedsNoConfigurationAndExplainsTemplates(t *testing.T) {
 			if !strings.Contains(out.String(), want) {
 				t.Fatal("help lacks", want)
 			}
+		}
+		// The complete JSON snippets are instructions users can paste into files.
+		// Validate them as policies, beyond checking that help mentions matchers.
+		remaining, examples := out.String(), 0
+		for {
+			start := strings.Index(remaining, "\n{\n")
+			if start < 0 {
+				break
+			}
+			remaining = remaining[start+1:]
+			decoder := json.NewDecoder(strings.NewReader(remaining))
+			decoder.DisallowUnknownFields()
+			var policy domain.RoutingPolicy
+			if err := decoder.Decode(&policy); err != nil {
+				t.Fatalf("invalid help example: %v", err)
+			}
+			if _, err := policy.Normalize(); err != nil {
+				t.Fatalf("invalid help policy: %v", err)
+			}
+			remaining = remaining[decoder.InputOffset():]
+			examples++
+		}
+		if examples != 3 {
+			t.Fatalf("help has %d complete policies; want .ru, all matchers and proxy-only", examples)
 		}
 	}
 }

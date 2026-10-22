@@ -100,7 +100,9 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 	if err := a.Run([]string{"status"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Server: none (direct route)") || !strings.Contains(out.String(), "Selected: [manual] one (not in use)") {
+	if !strings.Contains(out.String(), "Server: [manual] one\n") ||
+		strings.Contains(out.String(), "Selected:") || strings.Contains(out.String(), "not in use") ||
+		strings.Contains(out.String(), "Active server:") {
 		t.Fatal(out.String())
 	}
 	control.inspectErr = errors.New("control unavailable")
@@ -109,6 +111,14 @@ func TestRouteCLIReportsSavedActiveMismatchAndReconnect(t *testing.T) {
 		t.Fatal("unknown reported success")
 	}
 	if !strings.Contains(out.String(), "Active mode: unknown") || strings.Contains(out.String(), "stopped") {
+		t.Fatal(out.String())
+	}
+	out.Reset()
+	if err := a.Run([]string{"status"}); err == nil {
+		t.Fatal("unknown status reported success")
+	}
+	if !strings.Contains(out.String(), "Luch: unknown\n") ||
+		!strings.Contains(out.String(), "Server: [manual] one\n") || strings.Contains(out.String(), "Active server:") {
 		t.Fatal(out.String())
 	}
 }
