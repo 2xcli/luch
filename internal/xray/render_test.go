@@ -1,8 +1,11 @@
 package xray
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -250,5 +253,128 @@ func TestRenderTUNRejectsUnsafePhysicalInterface(t *testing.T) {
 		InterfaceName: "luch0", MTU: 1500, PhysicalInterface: "luch0",
 	}); err == nil {
 		t.Fatal("same TUN and physical interface was accepted")
+	}
+}
+
+func TestRenderRealityMLKEMHintIsRuntimeNeutral(t *testing.T) {
+	for _, crypto := range []struct {
+		name       string
+		encryption string
+		pqv        string
+	}{
+		{"none", "none", ""},
+		// These synthetic values test preservation, not a valid encryption setup or key.
+		{"case sensitive encryption and pqv", "mlkem768x25519plus.native.0rtt.AbCdEf", base64.RawURLEncoding.EncodeToString(make([]byte, 1952))},
+	} {
+		for _, transport := range []struct {
+			name  string
+			query string
+			flow  string
+			grpc  *grpcSettings
+			xhttp *xhttpSettings
+		}{
+			{"tcp", "type=tcp&flow=xtls-rprx-vision", "xtls-rprx-vision", nil, nil},
+			{"grpc", "type=grpc&serviceName=edge&authority=cdn.example&mode=multi", "", &grpcSettings{ServiceName: "edge", Authority: "cdn.example", MultiMode: true}, nil},
+			{"xhttp", "type=xhttp&path=%2Fsocket&host=cdn.example&mode=stream-up", "", nil, &xhttpSettings{Path: "/socket", Host: "cdn.example", Mode: "stream-up"}},
+		} {
+			base := "vless://" + testUUID + "@example.test:443?security=reality&fp=chrome&pbk=" + testPBK +
+				"&sni=Edge.Example&sid=01aB&spx=%2Fprobe&encryption=" + crypto.encryption + "&" + transport.query
+			if crypto.pqv != "" {
+				base += "&pqv=" + crypto.pqv
+			}
+			for _, renderer := range []struct {
+				name   string
+				render func(domain.Endpoint) ([]byte, error)
+			}{
+				{"normal", func(ep domain.Endpoint) ([]byte, error) { return Render(ep, 10808) }},
+				{"TUN JSON only", func(ep domain.Endpoint) ([]byte, error) {
+					return RenderTUN(ep, 10808, testTUNRenderOptions("eth0"))
+				}},
+			} {
+				t.Run(crypto.name+"/"+transport.name+"/"+renderer.name, func(t *testing.T) {
+					// Pass raw links directly: stored canonical links would hide parser regressions.
+					before, err := renderer.render(endpoint(base + "#Before"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					after, err := renderer.render(endpoint(base + "&support-x25519mlkem768=true#After"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(before, after) {
+						t.Fatalf("hint changed runtime JSON:\nbefore:\n%s\nafter:\n%s", before, after)
+					}
+					if bytes.Contains(after, []byte("support-x25519mlkem768")) {
+						t.Fatal("hint leaked into runtime JSON")
+					}
+					var got struct {
+						Outbounds []struct {
+							Settings       vlessOutboundSettings `json:"settings"`
+							StreamSettings streamSettings        `json:"streamSettings"`
+						} `json:"outbounds"`
+					}
+					if err := json.Unmarshal(after, &got); err != nil {
+						t.Fatal(err)
+					}
+					if len(got.Outbounds) != 1 {
+						t.Fatalf("outbounds = %d; want 1", len(got.Outbounds))
+					}
+					out := got.Outbounds[0]
+					if out.Settings.Encryption != crypto.encryption || out.Settings.Flow != transport.flow {
+						t.Fatalf("VLESS encryption or flow changed: %+v", out.Settings)
+					}
+					stream := out.StreamSettings
+					if stream.Security != "reality" || stream.Network != transport.name || stream.TLSSettings != nil {
+						t.Fatalf("runtime transport/security changed: %+v", stream)
+					}
+					wantReality := &realitySettings{
+						ServerName: "Edge.Example", Fingerprint: "chrome", Password: testPBK,
+						ShortID: "01aB", MLDSA65Verify: crypto.pqv, SpiderX: "/probe",
+					}
+					if !reflect.DeepEqual(stream.RealitySettings, wantReality) ||
+						!reflect.DeepEqual(stream.GRPCSettings, transport.grpc) || !reflect.DeepEqual(stream.XHTTPSettings, transport.xhttp) {
+						t.Fatalf("runtime security or transport fields changed: %+v", stream)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRenderRejectsMalformedVLESSQuery(t *testing.T) {
+	const marker = "synthetic-private-marker"
+	prefix := "vless://" + testUUID + "@example.test:443?"
+	reality := "security=reality&fp=chrome&pbk=" + testPBK
+	queries := map[string]string{
+		"semicolon pqv":      reality + "&pqv=" + marker + ";ignored=true",
+		"semicolon security": "security=" + marker + ";security=reality",
+	}
+	for _, escape := range []string{"%", "%0", "%GG"} {
+		queries["pqv "+escape] = reality + "&pqv=" + marker + escape
+		queries["security "+escape] = "security=" + marker + escape
+		queries["duplicate security "+escape] = reality + "&security=" + marker + escape
+	}
+	for name, query := range queries {
+		for _, renderer := range []struct {
+			name   string
+			render func(domain.Endpoint) ([]byte, error)
+		}{
+			{"normal", func(ep domain.Endpoint) ([]byte, error) { return Render(ep, 10808) }},
+			{"TUN JSON only", func(ep domain.Endpoint) ([]byte, error) {
+				return RenderTUN(ep, 10808, testTUNRenderOptions("eth0"))
+			}},
+		} {
+			t.Run(name+"/"+renderer.name, func(t *testing.T) {
+				link := prefix + query
+				data, err := renderer.render(endpoint(link))
+				if err == nil || len(data) != 0 {
+					t.Fatal("malformed query rendered a weaker/default configuration")
+				}
+				if !strings.Contains(err.Error(), "VLESS query is invalid") ||
+					strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), link) {
+					t.Fatalf("unsafe or unexpected render error: %v", err)
+				}
+			})
+		}
 	}
 }

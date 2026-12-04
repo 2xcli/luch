@@ -15,7 +15,10 @@ import (
 	"luch/internal/domain"
 )
 
-const maxLinkBytes = 16 << 10
+const (
+	maxLinkBytes     = 16 << 10
+	realityMLKEMHint = "support-x25519mlkem768"
+)
 
 var (
 	uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -26,7 +29,8 @@ var (
 		"mtu": {}, "tti": {}, "seed": {}, "headerType": {},
 		"sni": {}, "fp": {}, "alpn": {}, "ech": {}, "pcs": {}, "vcn": {},
 		"pbk": {}, "sid": {}, "pqv": {}, "spx": {},
-		"extra": {}, "fm": {},
+		realityMLKEMHint: {},
+		"extra":          {}, "fm": {},
 	}
 )
 
@@ -125,7 +129,10 @@ func decode(raw string) (Config, string, error) {
 		return Config{}, "", errors.New("VLESS server port is invalid")
 	}
 
-	query := u.Query()
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return Config{}, "", errors.New("VLESS query is invalid")
+	}
 	for key, values := range query {
 		if _, ok := knownFields[key]; !ok {
 			return Config{}, "", fmt.Errorf("VLESS query field %q is not supported", key)
@@ -194,6 +201,13 @@ func decode(raw string) (Config, string, error) {
 	}
 	if optionalValue(query, "fm") != "" {
 		return Config{}, "", errors.New("VLESS fm is not supported yet because arbitrary Xray JSON is not accepted")
+	}
+	if values, exists := query[realityMLKEMHint]; exists {
+		if values[0] != "true" || config.Security != "reality" || config.Fingerprint != "chrome" {
+			return Config{}, "", fmt.Errorf("VLESS query field %q requires true with REALITY and chrome fingerprint", realityMLKEMHint)
+		}
+		// The validated share-link hint is metadata, not runtime configuration.
+		query.Del(realityMLKEMHint)
 	}
 
 	u.Scheme = "vless"

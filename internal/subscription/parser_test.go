@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"encoding/base64"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -81,4 +82,90 @@ func TestParseLimitsEntries(t *testing.T) {
 	if _, err := Parse([]byte(strings.Join(lines, "\n"))); err == nil || !strings.Contains(err.Error(), "entries") {
 		t.Fatalf("entry limit error = %v", err)
 	}
+}
+
+func TestParseRealityMLKEMHintThreeNodeSubscription(t *testing.T) {
+	links := []string{
+		strings.Replace(strings.Replace(parserLinkTwo, "two.example", "one.example", 1), "#Germany", "#Нидерланды%20🇳🇱", 1),
+		parserLinkTwo,
+		strings.Replace(strings.Replace(parserLinkTwo, "two.example:443", "three.example:8443", 1), "#Germany", "#Third", 1),
+	}
+	baseline, err := Parse([]byte(strings.Join(links, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(baseline.Endpoints) != 3 || baseline.Skipped != 0 {
+		t.Fatalf("baseline = %+v", baseline)
+	}
+	identities := make(map[string]bool)
+	for index, wantName := range []string{"Нидерланды 🇳🇱", "Germany", "Third"} {
+		got := baseline.Endpoints[index]
+		if identities[got.ID] || got.Name != wantName {
+			t.Fatalf("node %d is not distinct or has wrong name: %+v", index, got)
+		}
+		identities[got.ID] = true
+		links[index] = strings.Replace(links[index], "#", "&support-x25519mlkem768=true#", 1)
+	}
+	payload := []byte(strings.Join(links, "\r\n") + "\r\n")
+	for _, test := range []struct {
+		name     string
+		encoding *base64.Encoding
+	}{
+		{"plaintext", nil},
+		{"standard padded", base64.StdEncoding},
+		{"standard raw", base64.RawStdEncoding},
+		{"URL padded", base64.URLEncoding},
+		{"URL raw", base64.RawURLEncoding},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := payload
+			if test.encoding != nil {
+				body = []byte(test.encoding.EncodeToString(payload))
+			}
+			got, err := Parse(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, baseline) {
+				t.Fatalf("hint changed endpoints, names, order or skips: got %+v; want %+v", got, baseline)
+			}
+		})
+	}
+}
+
+func TestParseRealityMLKEMHintPreservesSkipPolicy(t *testing.T) {
+	baseline, err := Parse([]byte(parserLinkTwo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hinted := strings.Replace(parserLinkTwo, "#", "&support-x25519mlkem768=true#", 1)
+	malformed := strings.Split(parserLinkTwo, "?")[0] + "?security=synthetic-private-marker%GG"
+	unknown := strings.Replace(hinted, "#", "&ignored=true#", 1)
+	for _, test := range []struct {
+		name    string
+		lines   []string
+		skipped int
+	}{
+		{"unhinted first", []string{parserLinkTwo, hinted}, 1},
+		{"hinted first", []string{hinted, parserLinkTwo}, 1},
+		{"partial snapshot", []string{malformed, hinted, unknown, "vmess://unsupported"}, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := Parse([]byte(strings.Join(test.lines, "\n")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Skipped != test.skipped || !reflect.DeepEqual(got.Endpoints, baseline.Endpoints) {
+				t.Fatalf("skip policy changed: got %+v; want endpoints %+v, skips %d", got, baseline.Endpoints, test.skipped)
+			}
+		})
+	}
+	t.Run("all invalid", func(t *testing.T) {
+		body := strings.Join([]string{
+			malformed, unknown, strings.Replace(hinted, "mlkem768=true", "mlkem768=false", 1), "vmess://unsupported",
+		}, "\n")
+		if _, err := Parse([]byte(body)); err == nil || strings.Contains(err.Error(), "synthetic-private-marker") {
+			t.Fatalf("all-invalid snapshot returned no error or leaked input: %v", err)
+		}
+	})
 }
