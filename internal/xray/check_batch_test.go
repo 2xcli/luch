@@ -49,7 +49,7 @@ func TestCheckSourceAll23HangReturnsWithin15Seconds(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	summary, err := service.CheckSource(context.Background(), "manual", nil)
+	summary, err := service.CheckSource(context.Background(), "manual", nil, nil)
 	elapsed := time.Since(started)
 	if err == nil || len(summary.Results) != 23 || summary.Failed != 23 || reached.Load() != 23 {
 		t.Fatalf("failed=%d rows=%d reached=%d error=%v", summary.Failed, len(summary.Results), reached.Load(), err)

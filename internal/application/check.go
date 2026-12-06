@@ -95,6 +95,14 @@ type CheckSummary struct {
 	Failed     int
 }
 
+// CheckObserver receives serialized presentation callbacks. Start receives only
+// row identities, before preparation; Result receives each final row once in
+// completion order. Returning an error stops delivery and cancels pending work.
+type CheckObserver struct {
+	Start  func(targetHost string, rows []ProbeResult) error
+	Result func(ProbeResult) error
+}
+
 type CheckFailedError struct {
 	Failed int
 	Total  int
@@ -110,7 +118,7 @@ type probeCandidate struct {
 	endpoint domain.Endpoint
 }
 
-func (s *Service) CheckSelected(ctx context.Context, control RuntimeControl) (CheckSummary, error) {
+func (s *Service) CheckSelected(ctx context.Context, control RuntimeControl, observer *CheckObserver) (CheckSummary, error) {
 	ctx, cancel := context.WithTimeout(ctx, CheckWorkBudget)
 	defer cancel()
 	catalog, err := s.checkCatalog(ctx)
@@ -128,10 +136,10 @@ func (s *Service) CheckSelected(ctx context.Context, control RuntimeControl) (Ch
 			break
 		}
 	}
-	return s.check(ctx, control, []probeCandidate{candidate})
+	return s.check(ctx, control, []probeCandidate{candidate}, observer)
 }
 
-func (s *Service) CheckSource(ctx context.Context, sourceName string, control RuntimeControl) (CheckSummary, error) {
+func (s *Service) CheckSource(ctx context.Context, sourceName string, control RuntimeControl, observer *CheckObserver) (CheckSummary, error) {
 	ctx, cancel := context.WithTimeout(ctx, CheckWorkBudget)
 	defer cancel()
 	catalog, err := s.checkCatalog(ctx)
@@ -149,10 +157,10 @@ func (s *Service) CheckSource(ctx context.Context, sourceName string, control Ru
 	for index, endpoint := range source.Endpoints {
 		candidates = append(candidates, probeCandidate{source: sourceName, number: index + 1, endpoint: endpoint})
 	}
-	return s.check(ctx, control, candidates)
+	return s.check(ctx, control, candidates, observer)
 }
 
-func (s *Service) CheckEndpoint(ctx context.Context, sourceName string, number int, control RuntimeControl) (CheckSummary, error) {
+func (s *Service) CheckEndpoint(ctx context.Context, sourceName string, number int, control RuntimeControl, observer *CheckObserver) (CheckSummary, error) {
 	ctx, cancel := context.WithTimeout(ctx, CheckWorkBudget)
 	defer cancel()
 	catalog, err := s.checkCatalog(ctx)
@@ -168,10 +176,10 @@ func (s *Service) CheckEndpoint(ctx context.Context, sourceName string, number i
 	}
 	return s.check(ctx, control, []probeCandidate{{
 		source: sourceName, number: number, endpoint: source.Endpoints[number-1],
-	}})
+	}}, observer)
 }
 
-func (s *Service) check(ctx context.Context, control RuntimeControl, candidates []probeCandidate) (CheckSummary, error) {
+func (s *Service) check(ctx context.Context, control RuntimeControl, candidates []probeCandidate, observer *CheckObserver) (CheckSummary, error) {
 	if s.prober == nil {
 		return CheckSummary{}, errors.New("server checker is not configured")
 	}
@@ -214,7 +222,7 @@ func (s *Service) check(ctx context.Context, control RuntimeControl, candidates 
 		return CheckSummary{}, errors.New("configured check URL has no target host")
 	}
 
-	results, cleanupErr := s.collectChecks(ctx, candidates, settings)
+	results, collectErr := s.collectChecks(ctx, candidates, settings, target.Hostname(), observer)
 
 	sort.SliceStable(results, func(left, right int) bool {
 		leftReady := results[left].Status == ProbeStatusReady
@@ -239,9 +247,9 @@ func (s *Service) check(ctx context.Context, control RuntimeControl, candidates 
 		}
 	}
 	if summary.Failed > 0 {
-		return summary, errors.Join(&CheckFailedError{Failed: summary.Failed, Total: len(results)}, cleanupErr)
+		return summary, errors.Join(&CheckFailedError{Failed: summary.Failed, Total: len(results)}, collectErr)
 	}
-	return summary, cleanupErr
+	return summary, collectErr
 }
 
 func (s *Service) checkCatalog(ctx context.Context) (domain.Catalog, error) {
@@ -253,12 +261,27 @@ func (s *Service) checkCatalog(ctx context.Context) (domain.Catalog, error) {
 	return s.store.Read()
 }
 
-func (s *Service) collectChecks(ctx context.Context, candidates []probeCandidate, settings Settings) (results []ProbeResult, cleanupErr error) {
+func (s *Service) collectChecks(ctx context.Context, candidates []probeCandidate, settings Settings, targetHost string, observer *CheckObserver) (results []ProbeResult, collectErr error) {
 	results = make([]ProbeResult, len(candidates))
 	requests := make([]ProbeRequest, len(candidates))
 	for index, candidate := range candidates {
 		results[index] = ProbeResult{Source: candidate.source, Number: candidate.number, Name: candidate.endpoint.Name}
 		requests[index] = ProbeRequest{Endpoint: s.withSSHSecret(candidate.endpoint), XrayPath: settings.XrayPath, TargetURL: settings.CheckURL}
+	}
+	if observer != nil && observer.Start != nil {
+		if err := observer.Start(targetHost, append([]ProbeResult(nil), results...)); err != nil {
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	deliver := func(result ProbeResult) {
+		if collectErr == nil && observer != nil && observer.Result != nil {
+			if err := observer.Result(result); err != nil {
+				collectErr = err
+				cancel()
+			}
+		}
 	}
 	batch, err := s.prober.PrepareCheck(ctx, requests)
 	if err == nil && batch == nil {
@@ -269,30 +292,49 @@ func (s *Service) collectChecks(ctx context.Context, candidates []probeCandidate
 			results[index].Status = ProbeStatusFailed
 			results[index].Failure = probeFailure(ctx, ctx, err)
 		}
-		return results, nil
+		for _, result := range results {
+			deliver(result)
+		}
+		return results, collectErr
 	}
 	defer func() {
 		if err := batch.Close(); err != nil {
 			// Infrastructure errors can include paths or credentials. Keep the
 			// CLI diagnostic bounded and independent of the underlying error.
-			cleanupErr = errors.New("check resource cleanup failed")
+			collectErr = errors.Join(collectErr, errors.New("check resource cleanup failed"))
 		}
 	}()
+	type completedRow struct {
+		index  int
+		result ProbeResult
+	}
+	// Each worker sends once. Buffering the known total lets probes finish even
+	// when output is slow; only this collector ever calls the observer.
+	completed := make(chan completedRow, len(candidates))
 	var group sync.WaitGroup
 	for index := range candidates {
 		group.Go(func() {
+			result := results[index]
 			measurement, err := batch.Probe(ctx, index)
 			if err == nil {
-				results[index].Status = ProbeStatusReady
-				results[index].Latency = measurement.Latency
+				result.Status = ProbeStatusReady
+				result.Latency = measurement.Latency
 			} else {
-				results[index].Status = ProbeStatusFailed
-				results[index].Failure = probeFailure(ctx, ctx, err)
+				result.Status = ProbeStatusFailed
+				result.Failure = probeFailure(ctx, ctx, err)
 			}
+			completed <- completedRow{index: index, result: result}
 		})
 	}
-	group.Wait()
-	return results, nil
+	go func() {
+		group.Wait()
+		close(completed)
+	}()
+	for row := range completed {
+		results[row.index] = row.result
+		deliver(row.result)
+	}
+	return results, collectErr
 }
 
 func probeFailure(probeCtx, parent context.Context, err error) ProbeFailure {

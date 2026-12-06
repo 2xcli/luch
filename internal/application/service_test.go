@@ -99,7 +99,7 @@ func TestCheckEndpointDoesNotChangeSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := service.CheckEndpoint(context.Background(), domain.ManualSource, 2, nil)
+	result, err := service.CheckEndpoint(context.Background(), domain.ManualSource, 2, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,20 +172,22 @@ func TestRunNotifiesBeforeStartingRuntime(t *testing.T) {
 }
 
 type scriptedProber struct {
-	mu           sync.Mutex
-	current      int
-	maxCurrent   int
-	calls        []string
-	latencies    map[string]time.Duration
-	errors       map[string]error
-	release      <-chan struct{}
-	prepared     int
-	closed       int
-	deadlines    []time.Time
-	prepareErr   error
-	closeErr     error
-	hangNames    map[string]bool
-	prepareDelay time.Duration
+	mu            sync.Mutex
+	current       int
+	maxCurrent    int
+	calls         []string
+	latencies     map[string]time.Duration
+	errors        map[string]error
+	release       <-chan struct{}
+	prepared      int
+	closed        int
+	deadlines     []time.Time
+	prepareErr    error
+	closeErr      error
+	hangNames     map[string]bool
+	prepareDelay  time.Duration
+	releaseByName map[string]<-chan struct{}
+	started       chan string
 }
 
 func (p *scriptedProber) PrepareCheck(ctx context.Context, requests []application.ProbeRequest) (application.CheckBatch, error) {
@@ -220,14 +222,21 @@ func (p *scriptedProber) Probe(ctx context.Context, request application.ProbeReq
 	deadline, _ := ctx.Deadline()
 	p.deadlines = append(p.deadlines, deadline)
 	p.mu.Unlock()
+	if p.started != nil {
+		p.started <- request.Endpoint.Name
+	}
 	defer func() {
 		p.mu.Lock()
 		p.current--
 		p.mu.Unlock()
 	}()
-	if p.release != nil && (p.hangNames == nil || p.hangNames[request.Endpoint.Name]) {
+	release := p.release
+	if p.releaseByName != nil {
+		release = p.releaseByName[request.Endpoint.Name]
+	}
+	if release != nil && (p.hangNames == nil || p.hangNames[request.Endpoint.Name]) {
 		select {
-		case <-p.release:
+		case <-release:
 		case <-ctx.Done():
 			return application.ProbeMeasurement{}, ctx.Err()
 		}
@@ -267,7 +276,7 @@ func TestCheckSourceSortsReadyByLatencyAndFailuresByNumber(t *testing.T) {
 		},
 	}
 	service, _ := newProbeService(t, prober, 4)
-	summary, err := service.CheckSource(context.Background(), domain.ManualSource, nil)
+	summary, err := service.CheckSource(context.Background(), domain.ManualSource, nil, nil)
 	var failed *application.CheckFailedError
 	if !errors.As(err, &failed) || failed.Failed != 2 || failed.Total != 4 {
 		t.Fatalf("check error = %v", err)
@@ -290,7 +299,7 @@ func TestCheckSourceStartsAllRowsTogetherInOneBatch(t *testing.T) {
 	service, _ := newProbeService(t, prober, 23)
 	done := make(chan error, 1)
 	go func() {
-		_, err := service.CheckSource(context.Background(), domain.ManualSource, nil)
+		_, err := service.CheckSource(context.Background(), domain.ManualSource, nil, nil)
 		done <- err
 	}()
 	deadline := time.Now().Add(time.Second)
@@ -332,7 +341,7 @@ func TestCheckSourceCancellationReturnsCanceledRows(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan application.CheckSummary, 1)
 	go func() {
-		summary, _ := service.CheckSource(ctx, domain.ManualSource, nil)
+		summary, _ := service.CheckSource(ctx, domain.ManualSource, nil, nil)
 		done <- summary
 	}()
 	deadline := time.Now().Add(time.Second)
@@ -371,7 +380,7 @@ func TestCheckSourcePreservesReadyRowsWhenSharedBudgetExpires(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	summary, err := service.CheckSource(ctx, "manual", nil)
+	summary, err := service.CheckSource(ctx, "manual", nil, nil)
 	if err == nil || summary.Succeeded != 1 || summary.Failed != 2 || summary.Results[0].Name != "server1" {
 		t.Fatalf("summary=%+v error=%v", summary, err)
 	}
@@ -404,7 +413,7 @@ func TestCheckBatchFailureAndCleanupFailureReturnNonzero(t *testing.T) {
 				prober.closeErr = errors.New("private-key")
 			}
 			service, _ := newProbeService(t, prober, 3)
-			summary, err := service.CheckSource(context.Background(), "manual", nil)
+			summary, err := service.CheckSource(context.Background(), "manual", nil, nil)
 			if err == nil || strings.Contains(err.Error(), "private-key") {
 				t.Fatalf("unsafe or absent error=%v", err)
 			}
@@ -419,6 +428,146 @@ func TestCheckBatchFailureAndCleanupFailureReturnNonzero(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckObserverCompletionOrderKeepsSortedSummary(t *testing.T) {
+	gates := []chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	prober := &scriptedProber{
+		latencies:     map[string]time.Duration{"server1": time.Millisecond, "server2": 2 * time.Millisecond, "server3": 3 * time.Millisecond},
+		releaseByName: map[string]<-chan struct{}{"server1": gates[0], "server2": gates[1], "server3": gates[2]},
+		started:       make(chan string, 3),
+	}
+	service, _ := newProbeService(t, prober, 3)
+	delivered := make(chan application.ProbeResult, 3)
+	done := make(chan application.CheckSummary, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() {
+		summary, err := service.CheckSource(ctx, "manual", nil, &application.CheckObserver{
+			Start: func(host string, rows []application.ProbeResult) error {
+				if host != "www.gstatic.com" || len(rows) != 3 || rows[0].Number != 1 || rows[0].Status != "" {
+					t.Errorf("start host=%s rows=%+v", host, rows)
+				}
+				rows[0].Name = "observer must not mutate collection"
+				return nil
+			},
+			Result: func(row application.ProbeResult) error { delivered <- row; return nil },
+		})
+		if err != nil {
+			t.Errorf("check: %v", err)
+		}
+		done <- summary
+	}()
+	for range 3 {
+		select {
+		case <-prober.started:
+		case <-ctx.Done():
+			t.Fatal("not all probes started")
+		}
+	}
+	for _, index := range []int{2, 1, 0} {
+		close(gates[index])
+		select {
+		case row := <-delivered:
+			if row.Number != index+1 || row.Name != fmt.Sprintf("server%d", index+1) || row.Status != application.ProbeStatusReady {
+				t.Fatalf("row=%+v", row)
+			}
+		case <-ctx.Done():
+			t.Fatal("completed row was not delivered")
+		}
+	}
+	summary := <-done
+	for index, row := range summary.Results {
+		if row.Number != index+1 {
+			t.Fatalf("summary lost latency sort: %+v", summary.Results)
+		}
+	}
+	if prober.closed != 1 {
+		t.Fatal("observer collection skipped cleanup")
+	}
+}
+
+func TestCheckObserverRetainsReadyRowsAfterCancelAndDeadline(t *testing.T) {
+	for _, stop := range []string{"cancel", "deadline"} {
+		t.Run(stop, func(t *testing.T) {
+			prober := &scriptedProber{
+				latencies: map[string]time.Duration{"server1": time.Millisecond, "server3": 3 * time.Millisecond},
+				release:   make(chan struct{}), hangNames: map[string]bool{"server2": true},
+			}
+			service, _ := newProbeService(t, prober, 3)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			var rows []application.ProbeResult
+			summary, err := service.CheckSource(ctx, "manual", nil, &application.CheckObserver{
+				Result: func(row application.ProbeResult) error {
+					rows = append(rows, row)
+					if stop == "cancel" && row.Status == application.ProbeStatusReady {
+						cancel()
+					}
+					return nil
+				},
+			})
+			if err == nil || len(rows) != 3 || summary.Succeeded != 2 || summary.Failed != 1 || prober.closed != 1 {
+				t.Fatalf("summary=%+v rows=%+v error=%v closed=%d", summary, rows, err, prober.closed)
+			}
+			want := application.ProbeFailureCanceled
+			if stop == "deadline" {
+				want = application.ProbeFailureTimeout
+			}
+			if summary.Results[2].Number != 2 || summary.Results[2].Failure != want {
+				t.Fatalf("pending row=%+v", summary.Results[2])
+			}
+		})
+	}
+}
+
+func TestCheckObserverFailureCancelsJoinsAndKeepsCleanupError(t *testing.T) {
+	prober := &scriptedProber{
+		release: make(chan struct{}), hangNames: map[string]bool{"server2": true, "server3": true},
+		closeErr: errors.New("private-secret-cleanup-path"),
+	}
+	service, _ := newProbeService(t, prober, 3)
+	outputErr := errors.New("output failed")
+	calls := 0
+	summary, err := service.CheckSource(context.Background(), "manual", nil, &application.CheckObserver{
+		Result: func(application.ProbeResult) error { calls++; return outputErr },
+	})
+	if !errors.Is(err, outputErr) || !strings.Contains(err.Error(), "check resource cleanup failed") || strings.Contains(err.Error(), "private-secret") {
+		t.Fatalf("unsafe or lost joined error: %v", err)
+	}
+	if calls != 1 || prober.closed != 1 || prober.current != 0 || summary.Succeeded != 1 || summary.Failed != 2 {
+		t.Fatalf("calls=%d closed=%d current=%d summary=%+v", calls, prober.closed, prober.current, summary)
+	}
+}
+
+func TestCheckObserverStartFailureAndSharedPreparationFailure(t *testing.T) {
+	t.Run("start", func(t *testing.T) {
+		prober := &scriptedProber{}
+		service, _ := newProbeService(t, prober, 2)
+		outputErr := errors.New("header failed")
+		summary, err := service.CheckSource(context.Background(), "manual", nil, &application.CheckObserver{
+			Start: func(string, []application.ProbeResult) error { return outputErr },
+		})
+		if !errors.Is(err, outputErr) || len(summary.Results) != 0 || prober.prepared != 0 {
+			t.Fatalf("summary=%+v error=%v prepared=%d", summary, err, prober.prepared)
+		}
+	})
+	t.Run("prepare", func(t *testing.T) {
+		prober := &scriptedProber{prepareErr: errors.New("private-secret")}
+		service, _ := newProbeService(t, prober, 3)
+		var rows []application.ProbeResult
+		summary, err := service.CheckSource(context.Background(), "manual", nil, &application.CheckObserver{
+			Result: func(row application.ProbeResult) error { rows = append(rows, row); return nil },
+		})
+		if err == nil || strings.Contains(err.Error(), "private-secret") || len(rows) != 3 || summary.Failed != 3 {
+			t.Fatalf("rows=%+v summary=%+v error=%v", rows, summary, err)
+		}
+		for i, row := range rows {
+			if row.Number != i+1 || row.Status != application.ProbeStatusFailed || row.Failure != application.ProbeFailureXray {
+				t.Fatalf("row=%+v", row)
+			}
+		}
+	})
 }
 
 func (r *recordingRuntime) RunTarget(target application.RuntimeTarget) error {

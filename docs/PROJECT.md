@@ -1,6 +1,6 @@
 # Luch Project Profile
 
-Last updated: 2026-10-21
+Last updated: 2026-12-06
 
 ## Status And Authority
 
@@ -150,13 +150,14 @@ luch run
 luch check
 luch check <source>
 luch check <source> <number>
+luch check --json [<source> [<number>]]
 luch remove <name>
 luch sub add <name>
 luch sub update <name>
 luch sub remove <name>
 ```
 
-`luch sub list` is intentionally absent because the source summary already shows subscription names and endpoint counts. Exact optional flags and machine-readable output remain implementation details. Commands must have useful errors, predictable exit codes, and no hidden changes to external services or desktop configuration.
+`luch sub list` is intentionally absent because the source summary already shows subscription names and endpoint counts. The check JSON contract is specified below; other optional flags and machine-readable formats remain implementation details. Commands must have useful errors, predictable exit codes, and no hidden changes to external services or desktop configuration.
 
 `luch use SOURCE NUMBER` stores the desired selection first. With no running
 manager, it saves selection for later proxy use. With a running normal or TUN
@@ -171,14 +172,41 @@ NUMBER` tests one displayed server. None of these forms changes durable
 selection, refreshes a subscription, uses the configured main proxy port, or
 mutates a running normal manager. One isolated Xray serves the whole check,
 with a separate loopback inbound mapped to each row's own proxy outbound.
-Each successful row requires an accepted proxied HTTPS response. Successful
-rows are sorted by measured latency; failures follow in source order. The measurement starts with the
+Each successful row requires an accepted proxied HTTPS response. Human output
+appends each final row once in completion order, retaining the original source
+number; it does not rank rows by latency or repeat a final table. Target and the
+four existing columns are preserved, with final Ready/failed counts only after
+cleanup. The same complete-line stdout stream is used for terminals and pipes,
+without ANSI controls. The measurement starts with the
 HTTPS request and ends at accepted response headers, so Xray validation and
 startup are excluded from latency but included in the common work deadline.
 Completed successes survive other rows timing out; unfinished rows report
 `timeout`, not proof of permanent server unavailability. Exit status is zero
 only when every requested server and cleanup succeed, one on failure, and two
-for invalid command usage. The table and source numbers are unchanged.
+for invalid command usage. The table columns and source numbers are unchanged.
+
+`luch check --json [SOURCE [NUMBER]]` writes one final JSON object plus newline
+after all probes and cleanup, with no intermediate human stdout. One `--json`
+is accepted anywhere among check arguments; duplicate/unknown flags are usage
+errors. Schema version 1 has `schema_version` (integer 1), `target_host` (string),
+`results` (array), `succeeded` and `failed` (integer probe counts). Every result
+has `source` (string), `number` (original source integer), `name` (string),
+`status` (`ready|failed`), `latency_ms` (integer for ready, null for failed), and
+`failure` (null for ready, `canceled|timeout|xray|network|tls|http` for failed).
+Milliseconds use the same rounding as human output: positive sub-millisecond
+measurements show at least 1; an actual zero stays 0. No credentials, endpoint
+configuration or raw errors are included.
+
+JSON retains application-summary ordering: ready rows by measured latency,
+then failures in source order. Human completion order is not a fastest-first
+contract; scripts needing structured results should use the versioned JSON.
+Identify a row by source and original number within that request's snapshot;
+numbers are not durable identities across subscription refreshes. When a summary
+exists, failed/canceled/timed-out checks still write JSON and return nonzero.
+Operational/usage errors before a summary produce no JSON stdout. SSH prompts
+and command diagnostics remain on stderr. Counts describe probes, not overall
+command success: a cleanup or output failure still returns one even when all
+probe rows are ready. Output errors do not bypass cleanup.
 
 Checking while a normal manager is active is allowed because probes own
 separate ports, files, and processes. Checking while TUN mode is active is
@@ -388,6 +416,10 @@ operation; TUN startup requires the exclusive side of that guard before any
 network preparation. This permits checks beside a normal manager while making
 a concurrent TUN start fail safely. The application layer snapshots the
 requested endpoints and schedules all immutable probe requests concurrently.
+An optional per-call observer receives final results through a serialized
+collector while other rows continue; writer failure cancels remaining work and
+joins workers before cleanup. Application summaries retain latency sorting,
+while human CLI rows follow completion order and JSON uses the final summary.
 The adapter validates one owner-only generated collection configuration, then
 starts one Xray child with unique reserved ephemeral loopback ports and explicit
 inbound-to-outbound mappings. These mappings exist only in temporary check JSON;
@@ -567,6 +599,9 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
   including SIGKILL/reaping when SIGTERM is ignored. Real-Xray mixed results
   prove row mapping; 2000-row rendering and core validation pass. Catalog-lock
   contention and control-socket waits honor the caller's check deadline.
+  Human results stream once per completed row; `check --json` emits a versioned
+  final summary only after cleanup. Both retain original source numbers and
+  existing failure exit classes; no check timeout is changed.
 - Global direct/proxy mode, separate named profiles, ordered destination
   routing, explicit version-3 migration, config validation and profile-aware
   status are implemented. Real Xray v26.6.22 verifies TCP/HTTP routing and

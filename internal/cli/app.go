@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -711,11 +712,29 @@ func (a *App) check(args []string) error {
 		summary application.CheckSummary
 		err     error
 	)
+	const checkUsage = "usage: luch check [--json] [SOURCE [NUMBER]]"
+	jsonOutput := false
+	positional := make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg == "--json" && !jsonOutput {
+			jsonOutput = true
+		} else if strings.HasPrefix(arg, "-") {
+			return usage(checkUsage)
+		} else {
+			positional = append(positional, arg)
+		}
+	}
+	args = positional
+	if len(args) > 2 {
+		return usage(checkUsage)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if len(args) > 2 {
-		return usage("usage: luch check [SOURCE [NUMBER]]")
-	}
+	// Let broken stdout return EPIPE so its writer error can cancel and clean up.
+	// SIGPIPE itself may come from an unrelated pipe and must not cancel probes.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
 	source, number := "", 0
 	if len(args) > 0 {
 		source = args[0]
@@ -757,54 +776,130 @@ func (a *App) check(args []string) error {
 	}
 	ctx, cancel := context.WithDeadline(ctx, started.Add(application.CheckWorkBudget+a.promptTime-promptBefore))
 	defer cancel()
+	output := checkOutput{out: a.out}
+	var observer *application.CheckObserver
+	if !jsonOutput {
+		observer = &application.CheckObserver{Start: output.start, Result: output.result}
+	}
 	switch len(args) {
 	case 0:
-		summary, err = a.service.CheckSelected(ctx, a.control)
+		summary, err = a.service.CheckSelected(ctx, a.control, observer)
 	case 1:
-		summary, err = a.service.CheckSource(ctx, args[0], a.control)
+		summary, err = a.service.CheckSource(ctx, args[0], a.control, observer)
 	case 2:
 		number, numberErr := positiveNumber(args[1])
 		if numberErr != nil {
 			return numberErr
 		}
-		summary, err = a.service.CheckEndpoint(ctx, args[0], number, a.control)
+		summary, err = a.service.CheckEndpoint(ctx, args[0], number, a.control, observer)
 	default:
-		return usage("usage: luch check [SOURCE [NUMBER]]")
+		return usage(checkUsage)
 	}
-	if len(summary.Results) == 0 {
+	if jsonOutput && len(summary.Results) > 0 {
+		return errors.Join(err, a.printCheckJSON(summary))
+	}
+	if len(summary.Results) == 0 || output.err != nil {
 		return err
 	}
-	if printErr := a.printCheckSummary(summary); printErr != nil {
-		return printErr
-	}
-	return err
+	return errors.Join(err, output.write("Ready: %d; failed: %d.\n", summary.Succeeded, summary.Failed))
 }
 
-func (a *App) printCheckSummary(summary application.CheckSummary) error {
-	if _, err := fmt.Fprintf(a.out, "Target: %s\n", summary.TargetHost); err != nil {
+type checkOutput struct {
+	out         io.Writer
+	err         error
+	numberWidth int
+	serverWidth int
+}
+
+func (o *checkOutput) start(targetHost string, rows []application.ProbeResult) error {
+	o.numberWidth, o.serverWidth = 1, len("SERVER")
+	for _, row := range rows {
+		o.numberWidth = max(o.numberWidth, len(strconv.Itoa(row.Number)))
+		// Match tabwriter's existing rune-count convention, not byte lengths.
+		o.serverWidth = max(o.serverWidth, len([]rune(checkServer(row))))
+	}
+	if err := o.write("Target: %s\n", targetHost); err != nil {
 		return err
 	}
-	writer := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(writer, "#\tSERVER\tSTATUS\tLATENCY/FAILURE"); err != nil {
-		return err
+	return o.write("%-*s  %-*s  %-6s  %s\n", o.numberWidth, "#", o.serverWidth, "SERVER", "STATUS", "LATENCY/FAILURE")
+}
+
+func (o *checkOutput) result(result application.ProbeResult) error {
+	detail := string(result.Failure)
+	if result.Status == application.ProbeStatusReady {
+		detail = checkLatency(result.Latency).String()
+	}
+	return o.write("%-*d  %-*s  %-6s  %s\n", o.numberWidth, result.Number, o.serverWidth, checkServer(result), result.Status, detail)
+}
+
+func (o *checkOutput) write(format string, args ...any) error {
+	if o.err != nil {
+		return o.err
+	}
+	line := fmt.Sprintf(format, args...)
+	n, err := io.WriteString(o.out, line)
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
+	o.err = err
+	return o.err
+}
+
+func checkServer(result application.ProbeResult) string {
+	return fmt.Sprintf("[%s] %s", result.Source, result.Name)
+}
+
+func checkLatency(latency time.Duration) time.Duration {
+	rounded := latency.Round(time.Millisecond)
+	if latency > 0 && rounded == 0 {
+		return time.Millisecond
+	}
+	return rounded
+}
+
+const checkJSONSchemaVersion = 1
+
+type checkJSONResult struct {
+	Source    string                    `json:"source"`
+	Number    int                       `json:"number"`
+	Name      string                    `json:"name"`
+	Status    application.ProbeStatus   `json:"status"`
+	LatencyMS *int64                    `json:"latency_ms"`
+	Failure   *application.ProbeFailure `json:"failure"`
+}
+
+func (a *App) printCheckJSON(summary application.CheckSummary) error {
+	output := struct {
+		SchemaVersion int               `json:"schema_version"`
+		TargetHost    string            `json:"target_host"`
+		Results       []checkJSONResult `json:"results"`
+		Succeeded     int               `json:"succeeded"`
+		Failed        int               `json:"failed"`
+	}{
+		SchemaVersion: checkJSONSchemaVersion, TargetHost: summary.TargetHost,
+		Results:   make([]checkJSONResult, 0, len(summary.Results)),
+		Succeeded: summary.Succeeded, Failed: summary.Failed,
 	}
 	for _, result := range summary.Results {
-		detail := string(result.Failure)
+		row := checkJSONResult{Source: result.Source, Number: result.Number, Name: result.Name, Status: result.Status}
 		if result.Status == application.ProbeStatusReady {
-			latency := result.Latency.Round(time.Millisecond)
-			if result.Latency > 0 && latency == 0 {
-				latency = time.Millisecond
-			}
-			detail = latency.String()
+			latency := checkLatency(result.Latency).Milliseconds()
+			row.LatencyMS = &latency
+		} else {
+			failure := result.Failure
+			row.Failure = &failure
 		}
-		if _, err := fmt.Fprintf(writer, "%d\t[%s] %s\t%s\t%s\n", result.Number, result.Source, result.Name, result.Status, detail); err != nil {
-			return err
-		}
+		output.Results = append(output.Results, row)
 	}
-	if err := writer.Flush(); err != nil {
+	data, err := json.Marshal(output)
+	if err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(a.out, "Ready: %d; failed: %d.\n", summary.Succeeded, summary.Failed)
+	data = append(data, '\n')
+	n, err := a.out.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
 	return err
 }
 
@@ -949,6 +1044,8 @@ Available commands:
   luch check                test the selected server through Xray and HTTPS
   luch check SOURCE         test every server in a source
   luch check SOURCE NUMBER  test one server without selecting it
+  luch check --json [SOURCE [NUMBER]]
+                            print one final schema-versioned JSON result
   luch run                  run Xray in the foreground
   luch config show          show effective runtime configuration
   luch config validate      validate config and all profile files, without changes
