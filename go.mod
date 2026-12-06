@@ -12,3 +12,8 @@ require (
 require github.com/vishvananda/netns v0.0.5
 
 require golang.org/x/crypto v0.57.0
+
+require (
+	golang.org/x/net v0.60.0
+	golang.org/x/text v0.42.0 // indirect
+)

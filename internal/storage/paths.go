@@ -9,15 +9,16 @@ import (
 )
 
 type Paths struct {
-	ConfigFile      string
-	DataDir         string
-	StateFile       string
-	PersistentState string
-	RuntimeDir      string
-	XrayConfig      string
-	ControlSocket   string
-	TUNRecoveryFile string
-	LogFile         string
+	ConfigFile               string
+	DataDir                  string
+	StateFile                string
+	SubscriptionIdentityFile string
+	PersistentState          string
+	RuntimeDir               string
+	XrayConfig               string
+	ControlSocket            string
+	TUNRecoveryFile          string
+	LogFile                  string
 }
 
 func DefaultPaths() (Paths, error) {
@@ -56,15 +57,16 @@ func ResolvePaths(home string, getenv func(string) string) (Paths, error) {
 		runtimeDir = filepath.Join(filepath.Clean(runtimeHome), "luch")
 	}
 	return Paths{
-		ConfigFile:      filepath.Join(configHome, "luch", "config.json"),
-		DataDir:         dataDir,
-		StateFile:       filepath.Join(dataDir, "state.json"),
-		PersistentState: persistentState,
-		RuntimeDir:      runtimeDir,
-		XrayConfig:      filepath.Join(runtimeDir, "xray.json"),
-		ControlSocket:   filepath.Join(runtimeDir, "control.sock"),
-		TUNRecoveryFile: filepath.Join(runtimeDir, "tun-recovery.json"),
-		LogFile:         filepath.Join(persistentState, "luch.log"),
+		ConfigFile:               filepath.Join(configHome, "luch", "config.json"),
+		DataDir:                  dataDir,
+		StateFile:                filepath.Join(dataDir, "state.json"),
+		SubscriptionIdentityFile: filepath.Join(dataDir, "subscription-identity.json"),
+		PersistentState:          persistentState,
+		RuntimeDir:               runtimeDir,
+		XrayConfig:               filepath.Join(runtimeDir, "xray.json"),
+		ControlSocket:            filepath.Join(runtimeDir, "control.sock"),
+		TUNRecoveryFile:          filepath.Join(runtimeDir, "tun-recovery.json"),
+		LogFile:                  filepath.Join(persistentState, "luch.log"),
 	}, nil
 }
 

@@ -78,6 +78,10 @@ The main experience is:
   absolute HTTPS URL. Output names the contacted host, and Luch sends no
   endpoint credentials, cookies, or subscription data to that HTTP target.
 - Subscription URLs are read through the same hidden-input boundary. The downloader requests a v2rayN-compatible link list, retains cookies only in memory across bounded redirects, and accepts plain-text or base64 snapshots under strict limits.
+- Subscription requests carry an opaque `X-HWID` derived from a persistent
+  random installation secret and the destination HTTPS origin. Hardware
+  identifiers are not collected. The identity and redirect contract is specified
+  under Subscription Identity And HWID below.
 - The initial protocol boundary accepts validated share links, starting with `vless://`; arbitrary complete Xray JSON profiles are not accepted.
 - A running Luch manager exposes a private owner-only Unix control socket for
   status, stop, and transactional reload without calling a service manager.
@@ -268,6 +272,9 @@ migration examples are in `docs/ROUTING.md`; SSH inputs are in `docs/SSH.md`.
   for hidden terminal input and `golang.org/x/crypto/ssh` v0.57.0 for embedded
   SSH. The reviewed SSH dependency requires `x/sys` v0.48.0. Xray remains separate.
   Go supplementary-library BSD notices are in `docs/THIRD_PARTY_NOTICES.md`.
+- Subscription identity normalization uses `golang.org/x/net/idna` v0.60.0
+  and indirect `golang.org/x/text` v0.42.0 to give Unicode/Punycode domain
+  equivalents the same scope without upgrading the existing SSH dependencies.
 - The approved TUN distribution adds a second first-party executable,
   `luch-tun-helper`. Its fixed target path is
   `/usr/libexec/luch/luch-tun-helper`; it is installed separately as
@@ -318,7 +325,7 @@ Use XDG locations, with standard environment-variable overrides:
 | Purpose | Default path | Contents |
 | --- | --- | --- |
 | User configuration | `~/.config/luch/config.json` | Optional JSON with `port`, `xray_path`, `check_url`, and versioned `routing` |
-| Durable data | `~/.local/share/luch/` | Versioned source, endpoint, and selection data |
+| Durable data | `~/.local/share/luch/` | Versioned source, endpoint, selection, and private subscription installation identity |
 | Persistent state | `~/.local/state/luch/` | Non-secret operational state and diagnostics |
 | Managed runtime assets | `~/.local/lib/luch/` | Optional Luch-managed assets if that feature is approved later |
 | Per-run files | `$XDG_RUNTIME_DIR/luch/` | Generated Xray config, sockets, transient metadata |
@@ -352,6 +359,69 @@ Stop a newer manager before downgrading and restore a compatible config backup.
 Routing does not change catalog schema. The first SSH entry writes catalog
 version 2; VLESS-only catalogs remain version 1. Older binaries cannot read an
 SSH catalog. Stable VLESS identities and subscription refresh are preserved.
+
+### Subscription Identity And HWID
+
+The owner approved HWID-protected subscription support and v0.4.1 on 2026-12-06.
+`docs/21-subscription-hwid.md` records the implementation, checked server/client
+references, test evidence, and separate live-verification boundary.
+
+The loader lazily creates one cryptographically random 32-byte installation
+secret in `$XDG_DATA_HOME/luch/subscription-identity.json`, default
+`~/.local/share/luch/subscription-identity.json`. It is durable private data,
+not runtime/cache state. The file is versioned, bounded and owner-only (`0600`);
+its private directory is `0700`. Initialization is interprocess-locked and must
+persist successfully before any HWID-bearing request. Corruption, unsafe file
+objects/permissions and persistence errors stop loading rather than replacing
+the identity. Restoring the original private file preserves the identity;
+deleting it is not an HTTP troubleshooting step.
+
+Only newly created objects receive exact private permissions; existing unsafe
+objects are not automatically repaired. A bounded secret-free recovery record
+in the dedicated lock protects directory creation interrupted after publication.
+Existing caller-provisioned directories do not require reading or syncing their
+entire ancestor hierarchy. The identity file and its final directory are synced
+before use; recovery does not generate a substitute device identifier.
+
+Every subscription load sends `X-HWID`: 64 lowercase hex characters from
+HMAC-SHA256 with the stored secret as key and the versioned domain separator
+`luch/subscription-hwid/v1` plus a zero byte and canonical HTTPS origin as input.
+The secret itself, machine-id, MAC, computer hostname and hardware metadata are
+never sent. Scope excludes source name, URL path and token. Host case,
+Unicode/Punycode equivalents, the terminal DNS root dot, canonical IP spelling,
+and numeric/default-443 ports are normalized without DNS lookup or rewriting
+the outgoing URL. Distinct subdomains and nondefault ports remain distinct.
+Changes to this formula are identity migrations, not transparent refactors.
+
+Each HTTPS redirect receives the destination origin's derived HWID, never the
+previous origin's value. Existing TLS validation, transport/proxy behavior,
+in-memory cookies, Referer removal, five-redirect maximum and response/parser
+limits remain. Identity acquisition shares the loader's 20-second deadline and
+honors shorter caller cancellation/deadlines; this is not a new whole-CLI or
+uninterruptible-filesystem-I/O duration guarantee.
+
+This identifies an installation, not physical hardware. Keeping the data file
+through a binary upgrade/reinstall preserves it; losing it, changing XDG data
+locations, or changing origin may consume another provider device slot. Copying
+it clones the installation identity. Separate origins receive different IDs,
+but providers sharing one origin see the same ID. A backend applying HWID gates
+at two redirect origins may register two identities. Even an unlimited
+subscription server may record a supplied HWID.
+
+HWID errors retain the real HTTP status and explain only supported response
+signals for missing/unaccepted identity, a blocked device, or no free device
+slots. An ordinary 404 stays an ordinary HTTP error. Active/limit headers alone
+are not rejection evidence. The checked 3x-ui HTTP-200 dummy link-list rejection
+is recognized narrowly, without accepting arbitrary full JSON/YAML profiles or
+printing raw response content. Failed add/update preserves an existing working
+snapshot; there is no automatic retry without HWID or with a replacement ID.
+
+No catalog/config schema migration, new CLI syntax, endpoint selection change,
+runtime reload, helper upgrade, or server change is required. Non-fetching
+commands do not initialize the identity. Older Luch binaries ignore the
+separate file and retain their previous lack of HWID support. Live HWID-bearing
+verification needs separate owner approval because GET/HEAD can register a
+device before later parsing or cancellation fails.
 
 ## Source And Endpoint Model
 
@@ -721,6 +791,8 @@ Never commit real configuration, VLESS links, subscription URLs, UUIDs, private 
 - [x] Fresh local Git repository initialized on `main` without a remote or commit.
 - [x] Standalone VLESS rendering and foreground run path implemented and tested.
 - [x] Named VLESS subscription add/update/remove, grouping, selection preservation, and live execution implemented and verified.
+- [x] Persistent per-origin subscription HWID, safe initialization/redirects,
+  supported rejection diagnostics and isolated regression checks complete.
 - [x] Application workflows separated from CLI presentation through explicit ports.
 - [x] Non-mutating `luch check`, `luch check SOURCE`, and `luch check SOURCE
   NUMBER` implemented with bounded real Xray+HTTPS probes and tested.

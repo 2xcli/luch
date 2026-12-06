@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -576,6 +578,171 @@ func TestFailedSubscriptionUpdateKeepsPreviousSnapshot(t *testing.T) {
 	source, ok := catalog.Source("main")
 	if !ok || len(source.Endpoints) != 1 || source.Endpoints[0].ID != "original" {
 		t.Fatalf("snapshot changed after failed update: %+v", source)
+	}
+}
+
+type cliSubscriptionTransport func(*http.Request) (*http.Response, error)
+
+func (f cliSubscriptionTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func newHWIDTestApp(t *testing.T, rawURL string, transport http.RoundTripper) (*App, *storage.Store, storage.Paths, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	root := t.TempDir()
+	for key, path := range map[string]string{
+		"HOME":            filepath.Join(root, "home"),
+		"XDG_CONFIG_HOME": filepath.Join(root, "config"),
+		"XDG_DATA_HOME":   filepath.Join(root, "data"),
+		"XDG_STATE_HOME":  filepath.Join(root, "state"),
+		"XDG_RUNTIME_DIR": filepath.Join(root, "runtime"),
+	} {
+		t.Setenv(key, path)
+	}
+	paths, err := storage.DefaultPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := storage.NewStore(paths)
+	// No test in this package runs in parallel. Capture the fixture transport
+	// only during construction and restore the default before HTTP can begin.
+	loader := func() *subscription.Loader {
+		previous := http.DefaultTransport
+		http.DefaultTransport = transport
+		defer func() { http.DefaultTransport = previous }()
+		return subscription.NewLoader(storage.NewSubscriptionIdentityStore(paths.SubscriptionIdentityFile))
+	}()
+	service := application.NewService(
+		store, application.EndpointParserFunc(vless.Parse), loader,
+		nil, nil, storage.NewConfigStore(paths.ConfigFile),
+	)
+	out, errOut := &bytes.Buffer{}, &bytes.Buffer{}
+	app := New(service, strings.NewReader(""), out, errOut, "test", func(prompt string) (string, error) {
+		if prompt != "Subscription URL: " {
+			t.Fatalf("unexpected secret prompt = %q", prompt)
+		}
+		return rawURL, nil
+	})
+	return app, store, paths, out, errOut
+}
+
+func TestSubscriptionHWIDCLIOutputAndExitClasses(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		status      int
+		headers     http.Header
+		body        string
+		wantOut     string
+		wantFailure string
+	}{
+		{name: "ordinary", status: 200, body: cliTestLink},
+		{name: "protected at limit", status: 200, body: cliTestLink, headers: http.Header{
+			"X-Hwid-Active": {"true"}, "X-Hwid-Limit": {"true"},
+		}},
+		{name: "skipped entries", status: 200, body: cliTestLink + "\nvmess://fixture-private-unsupported\nvless://fixture-private-invalid", wantOut: "Subscription main: skipped 2 unsupported or invalid entries.\n"},
+		{name: "not supported", status: 404, headers: http.Header{
+			"X-Hwid-Active": {"true"}, "X-Hwid-Not-Supported": {"true"},
+		}, wantFailure: "HWID is required or was not accepted"},
+		{name: "blocked", status: 404, headers: http.Header{
+			"X-Hwid-Active": {"true"}, "X-Hwid-Blocked": {"true"},
+		}, wantFailure: "HWID is blocked"},
+		{name: "device limit", status: 404, headers: http.Header{
+			"X-Hwid-Active": {"true"}, "X-Hwid-Max-Devices-Reached": {"true"},
+		}, wantFailure: "HWID device limit reached"},
+		{name: "ordinary 404", status: 404, wantFailure: "subscription server returned HTTP 404"},
+		{name: "active alone is not rejection", status: 404, headers: http.Header{
+			"X-Hwid-Active": {"true"}, "X-Hwid-Limit": {"true"},
+		}, wantFailure: "subscription server returned HTTP 404"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			const rawURL = "https://provider.test/fixture-private-token?token=fixture-private-query"
+			body := scenario.body
+			if body == "" {
+				body = "fixture-private-response " + rawURL
+			}
+			var hwid string
+			requests := 0
+			transport := cliSubscriptionTransport(func(request *http.Request) (*http.Response, error) {
+				requests++
+				hwid = request.Header.Get("X-HWID")
+				return &http.Response{
+					StatusCode: scenario.status, Header: scenario.headers,
+					Body: io.NopCloser(strings.NewReader(body)), Request: request,
+				}, nil
+			})
+			app, store, paths, out, errOut := newHWIDTestApp(t, rawURL, transport)
+			err := app.Run([]string{"sub", "add", "main"})
+			if requests != 1 || len(hwid) != 64 {
+				t.Fatal("subscription command did not send exactly one HWID-bearing request")
+			}
+			if out.String() != scenario.wantOut || errOut.Len() != 0 {
+				t.Fatalf("command streams: stdout=%q stderr=%q", out.String(), errOut.String())
+			}
+			if scenario.wantFailure == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := app.Run([]string{"sub", "add", "main"}); err == nil || ExitCode(err) != 1 || requests != 1 {
+					t.Fatal("repeated CLI add did not reject the existing source before HTTP")
+				}
+			} else {
+				if err == nil || ExitCode(err) != 1 || !strings.Contains(err.Error(), "HTTP 404") || !strings.Contains(err.Error(), scenario.wantFailure) {
+					t.Fatalf("error=%v, want operational failure %q", err, scenario.wantFailure)
+				}
+				if scenario.wantFailure == "subscription server returned HTTP 404" && err.Error() != scenario.wantFailure {
+					t.Fatalf("ordinary HTTP error was reclassified: %v", err)
+				}
+			}
+			catalog, readErr := store.Read()
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			_, exists := catalog.Source("main")
+			if exists != (scenario.wantFailure == "") {
+				t.Fatal("catalog persistence disagrees with command success")
+			}
+			secret, secretErr := storage.NewSubscriptionIdentityStore(paths.SubscriptionIdentityFile).LoadOrCreate(context.Background())
+			if secretErr != nil {
+				t.Fatal(secretErr)
+			}
+			diagnostic := out.String() + errOut.String()
+			if err != nil {
+				diagnostic += err.Error()
+			}
+			for _, private := range []string{
+				rawURL, "fixture-private", "provider.test", hwid, fmt.Sprintf("%x", secret), "123e4567", "vless://",
+			} {
+				if strings.Contains(diagnostic, private) {
+					t.Fatal("CLI disclosed subscription, response or identity data")
+				}
+			}
+		})
+	}
+}
+
+func TestSubscriptionHWIDCLIInvalidUsageAndURLStayLazy(t *testing.T) {
+	requests := 0
+	app, _, paths, out, errOut := newHWIDTestApp(t, "http://provider.test/fixture-private-token", cliSubscriptionTransport(func(*http.Request) (*http.Response, error) {
+		requests++
+		return nil, errors.New("HTTP must not be reached")
+	}))
+	for _, args := range [][]string{
+		{"sub", "add", "manual"},
+		{"sub", "update", "manual"},
+		{"sub", "add", "main", "extra"},
+	} {
+		if err := app.Run(args); err == nil || ExitCode(err) != 2 {
+			t.Fatalf("invalid subscription usage %v: %v", args, err)
+		}
+	}
+	if err := app.Run([]string{"sub", "add", "main"}); err == nil || ExitCode(err) != 1 {
+		t.Fatalf("invalid subscription URL: %v", err)
+	}
+	if _, err := os.Lstat(paths.SubscriptionIdentityFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid command or URL initialized identity: %v", err)
+	}
+	if requests != 0 || out.Len() != 0 || errOut.Len() != 0 {
+		t.Fatal("invalid subscription command produced HTTP or success output")
 	}
 }
 

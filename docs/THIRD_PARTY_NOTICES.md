@@ -2,7 +2,9 @@
 
 ## Go Supplementary Libraries
 
-Luch uses golang.org/x/crypto, golang.org/x/sys and golang.org/x/term.
+Luch uses golang.org/x/crypto, golang.org/x/net, golang.org/x/sys,
+golang.org/x/term and golang.org/x/text. Subscription-origin normalization uses
+golang.org/x/net/idna v0.60.0 with golang.org/x/text v0.42.0.
 Their Go Authors BSD-3-Clause notice follows. External Xray-core is installed
 separately and retains its own license.
 
@@ -39,3 +41,4 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Checklist
 
 - [x] Embedded SSH dependency license and attribution retained.
+- [x] Subscription IDNA dependencies' BSD-3-Clause license and attribution retained.

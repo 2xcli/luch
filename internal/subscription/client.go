@@ -25,33 +25,28 @@ var (
 )
 
 type Loader struct {
-	client *http.Client
+	client     *http.Client
+	identities IdentityStore
 }
 
-func NewLoader() *Loader {
-	return newLoader(http.DefaultTransport)
+// IdentityStore returns a durably persisted installation secret. Errors must
+// describe a safe local recovery action without exposing secret file contents.
+type IdentityStore interface {
+	LoadOrCreate(context.Context) ([32]byte, error)
 }
 
-func newLoader(transport http.RoundTripper) *Loader {
+func NewLoader(identities IdentityStore) *Loader {
+	return newLoader(http.DefaultTransport, identities)
+}
+
+func newLoader(transport http.RoundTripper, identities IdentityStore) *Loader {
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{
 		Transport: transport,
 		Jar:       jar,
 		Timeout:   requestTime,
 	}
-	client.CheckRedirect = func(request *http.Request, previous []*http.Request) error {
-		if len(previous) > maxRedirects {
-			return errRedirectLimit
-		}
-		if err := validateParsedURL(request.URL); err != nil {
-			return errBadRedirect
-		}
-		// net/http derives Referer from the previous request URL before
-		// CheckRedirect runs. Subscription URLs may contain bearer tokens.
-		request.Header.Del("Referer")
-		return nil
-	}
-	return &Loader{client: client}
+	return &Loader{client: client, identities: identities}
 }
 
 func (l *Loader) Load(ctx context.Context, rawURL string) (Result, error) {
@@ -59,28 +54,87 @@ func (l *Loader) Load(ctx context.Context, rawURL string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	// Identity locking and persistence share the existing HTTP budget. Keeping
+	// Client.Timeout alone would start a fresh budget only after storage returns.
+	ctx, cancel := context.WithTimeout(ctx, requestTime)
+	defer cancel()
+	origin, err := canonicalHTTPSOrigin(parsed)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, requestError(ctx, err)
+	}
+	if l.identities == nil {
+		return Result{}, errors.New("subscription identity store is unavailable; restore local identity storage and retry")
+	}
+	secret, err := l.identities.LoadOrCreate(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Result{}, requestError(ctx, err)
+		}
+		return Result{}, fmt.Errorf("load subscription identity: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, requestError(ctx, err)
+	}
+
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return Result{}, errors.New("create subscription request")
 	}
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Accept", "text/plain, application/octet-stream;q=0.9, */*;q=0.1")
+	request.Header.Set(hwidHeader, hwidForOrigin(secret, origin))
 
-	response, err := l.client.Do(request)
+	// Transport and cookies retain the loader's lifetime, but a concurrent Load
+	// must never replace another call's secret or redirect callback.
+	client := *l.client
+	client.CheckRedirect = func(request *http.Request, previous []*http.Request) error {
+		if len(previous) > maxRedirects {
+			return errRedirectLimit
+		}
+		targetOrigin, err := canonicalHTTPSOrigin(request.URL)
+		if err != nil {
+			return errBadRedirect
+		}
+		// net/http copies the initial headers before CheckRedirect. Always
+		// replace its source HWID, including on A -> B -> A and port changes.
+		request.Header.Set(hwidHeader, hwidForOrigin(secret, targetOrigin))
+		// net/http derives Referer from the previous URL. It may contain tokens.
+		request.Header.Del("Referer")
+		return nil
+	}
+
+	response, err := client.Do(request)
 	if err != nil {
 		return Result{}, requestError(ctx, err)
 	}
 	defer response.Body.Close()
+	if reason := hwidHeaderRejection(response.Header); reason != hwidAccepted {
+		return Result{}, reason.responseError(response.StatusCode)
+	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return Result{}, fmt.Errorf("subscription server returned HTTP %d", response.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return Result{}, requestError(ctx, err)
+		}
 		return Result{}, errors.New("read subscription response")
 	}
 	if len(body) > maxBodyBytes {
 		return Result{}, fmt.Errorf("subscription response exceeds %d MiB", maxBodyBytes>>20)
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, requestError(ctx, err)
+	}
+	if response.StatusCode == http.StatusOK && trueHeader(response.Header, "X-Hwid-Active") {
+		if reason := hwidDummyRejection(body); reason != hwidAccepted {
+			return Result{}, reason.responseError(response.StatusCode)
+		}
 	}
 	return Parse(body)
 }

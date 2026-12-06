@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -21,6 +22,9 @@ func TestResolvePathsUsesXDGAndSafeRuntimeFallback(t *testing.T) {
 	}
 	if paths.StateFile != filepath.Join(home, "data", "luch", "state.json") {
 		t.Fatalf("state path = %q", paths.StateFile)
+	}
+	if paths.SubscriptionIdentityFile != filepath.Join(home, "data", "luch", "subscription-identity.json") {
+		t.Fatalf("subscription identity path = %q", paths.SubscriptionIdentityFile)
 	}
 	if paths.RuntimeDir != filepath.Join(home, "state", "luch", "runtime") {
 		t.Fatalf("runtime fallback = %q", paths.RuntimeDir)
@@ -48,6 +52,21 @@ func TestResolvePathsUsesXDGAndSafeRuntimeFallback(t *testing.T) {
 	}
 	if paths.TUNRecoveryFile != filepath.Join(string(filepath.Separator), "run", "user", "1000", "luch", "tun-recovery.json") {
 		t.Fatalf("TUN recovery path = %q", paths.TUNRecoveryFile)
+	}
+}
+
+func TestSubscriptionIdentityPathDefaultsAndResolutionDoesNotCreateFiles(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	paths, err := ResolvePaths(home, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paths.SubscriptionIdentityFile != filepath.Join(home, ".local", "share", "luch", "subscription-identity.json") {
+		t.Fatalf("default subscription identity path = %q", paths.SubscriptionIdentityFile)
+	}
+	_ = NewSubscriptionIdentityStore(paths.SubscriptionIdentityFile)
+	if _, err := os.Lstat(home); !os.IsNotExist(err) {
+		t.Fatalf("path resolution or store construction created user data: %v", err)
 	}
 }
 

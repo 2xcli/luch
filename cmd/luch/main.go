@@ -75,7 +75,7 @@ func buildProgram() (*program, error) {
 	service := application.NewService(
 		storage.NewStore(paths),
 		application.EndpointParserFunc(vless.Parse),
-		subscription.NewLoader(),
+		subscription.NewLoader(storage.NewSubscriptionIdentityStore(paths.SubscriptionIdentityFile)),
 		runtime,
 		runtime,
 		settings,
